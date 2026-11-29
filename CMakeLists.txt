@@ -233,6 +233,13 @@ if(BUILD_SHARED_LIBS)
         PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                $<INSTALL_INTERFACE:include/rocketnpu>)
     target_link_libraries(rocketnpu_shared PUBLIC Threads::Threads m PRIVATE ${DRM_LIBRARIES})
+    # An external provider goes INTO the shared library: its objects call the seam, and a
+    # shared library with the seam undefined loads nowhere. It calls back into this library,
+    # which is already on the line, so no rescan group is needed here. A provider built as a
+    # static archive must be position-independent.
+    if(ROCKETNPU_PROVIDER STREQUAL "external" AND ROCKETNPU_PROVIDER_LIB)
+        target_link_libraries(rocketnpu_shared PRIVATE ${ROCKETNPU_PROVIDER_LIB})
+    endif()
 endif()
 
 # --- public API (consumed by the ggml-rocket backend) ---
