@@ -149,6 +149,7 @@ static int8_t r76p_avg_round(long sum, int dw, int dh)
  * `src` is a BORROWED cube: when cube_in is set the handle reads a producer's output
  * surface directly and its own feature cube is dropped, so an inference does no scatter
  * and no cache maintenance on the input side at all. */
+struct r76p_lag_pos;
 struct rocket_pool_int8_rk3576_handle {
     int              fd;
     rocket_pool_desc d;
@@ -182,6 +183,10 @@ struct rocket_pool_int8_rk3576_handle {
      * between a property of the part and a property of one layer's placement. Counted per
      * HANDLE so a caller can print it per layer. */
     unsigned         lag_fires, lag_calls;
+    /* The output positions where the divisor lag can show (r76p_lag_build()); empty on a pool
+     * that has none. */
+    struct r76p_lag_pos *lag_pos;
+    unsigned         lag_npos;
     unsigned long    lag_discr;       /* summed over every check, RE readout only */
     /* A PARENT owns slices and no BOs. Its geometry is the caller's whole plane, which is
      * what rocket_pool_int8_rk3576_ow_slices() and the refusals below are stated over. */
@@ -535,6 +540,8 @@ static int r76p_build(const struct rocket_pool_int8_rk3576_handle *h, const char
     return ROCKET_OK;
 }
 
+static int r76p_lag_build(struct rocket_pool_int8_rk3576_handle *h, const char *entry);
+
 /* (Re)generate the register program into the handle's regcmd BO. Called at pack time and
  * again whenever the input BO changes, which is the only thing in the program that a
  * caller can move after packing. */
@@ -685,7 +692,7 @@ rocket_pool_int8_pack_rk3576(int fd, const rocket_pool_desc *d, int in_zp)
     memset(h->in.ptr, 0, h->in_bytes);
     rocket_bo_fini(fd, &h->in);
 
-    if (r76p_gen(h, entry) != ROCKET_OK) {
+    if (r76p_lag_build(h, entry) != ROCKET_OK || r76p_gen(h, entry) != ROCKET_OK) {
         rocket_pool_int8_free_rk3576(fd, h);
         return NULL;
     }
@@ -1146,6 +1153,27 @@ static unsigned r76p_lag_positions(const struct rocket_pool_int8_rk3576_handle *
     return n;
 }
 
+/* Build the handle's list, once, at pack time: it is a function of the geometry alone, and a
+ * check that had to allocate per call would be off exactly when memory is short. */
+static int r76p_lag_build(struct rocket_pool_int8_rk3576_handle *h, const char *entry)
+{
+    const size_t cap = (size_t)h->oh * h->ow;
+    struct r76p_lag_pos *fit;
+
+    if (!r76p_lag_observable(&h->d)) return ROCKET_OK;
+    h->lag_pos = (struct r76p_lag_pos *)malloc(cap * sizeof *h->lag_pos);
+    if (!h->lag_pos) {
+        ROCKET_LOGE("%s: no memory for the %zu-position divisor-lag list, and a padded "
+                    "average is not run unchecked\n", entry, cap);
+        return ROCKET_E_NOMEM;
+    }
+    h->lag_npos = r76p_lag_positions(h, h->lag_pos, (unsigned)cap);
+    /* Only the border windows are on it, so most of the allocation is spare. */
+    fit = (struct r76p_lag_pos *)realloc(h->lag_pos, (h->lag_npos ? h->lag_npos : 1) * sizeof *fit);
+    if (fit) h->lag_pos = fit;
+    return ROCKET_OK;
+}
+
 /* ONE INPUT ELEMENT, IN WHICHEVER LAYOUT THIS HANDLE READS. `in` is the caller's
  * row-major tensor — a column slice reads it through its own window rather than at its
  * own width — and NULL on a cube join, where the producer's surface is read in place at
@@ -1361,26 +1389,19 @@ static void r76p_lag_report(const char *entry, const struct r76p_lag_score *sc)
 int rocket_pool_int8_rk3576_lag_check(int fd, rocket_pool_int8_rk3576_handle *h,
                                       const void *surf)
 {
-    struct r76p_lag_pos *pos;
-    unsigned npos, cap;
     int ok = 1;
 
     if (!h || !surf || !h->cube_in || !h->src.ptr) return 1;
     if (!r76p_lagcheck_on() || !r76p_lag_observable(&h->d)) return 1;
-    cap = h->oh * h->ow;
-    pos = (struct r76p_lag_pos *)malloc((size_t)cap * sizeof *pos);
-    if (!pos) return 1;                       /* a check that cannot run is not a failure */
-    npos = r76p_lag_positions(h, pos, cap);
-    if (npos) {
+    if (h->lag_npos) {
         struct r76p_lag_score sc;
         rocket_bo_prep(fd, &h->src, 0, 2000000000ull);
-        ok = r76p_divisor_ok(h, NULL, (const int8_t *)surf, pos, npos, &sc);
+        ok = r76p_divisor_ok(h, NULL, (const int8_t *)surf, h->lag_pos, h->lag_npos, &sc);
         rocket_bo_fini(fd, &h->src);
         h->lag_calls++;
         h->lag_discr += sc.discr;
         if (!ok) { h->lag_fires++; r76p_lag_report("rocket_pool_int8_rk3576_lag_check", &sc); }
     }
-    free(pos);
     return ok;
 }
 
@@ -1467,7 +1488,6 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
     struct r76p_prof prof;
     double t0, tw;
     int rc, cycled = 0, confirmed = 0;
-    struct r76p_lag_pos *lagpos = NULL;
     unsigned nlag = 0, lagged = 0;
     /* Whether osurf's read bracket is open. Every CPU look at the surface — the write
      * scan, the lag check and the de-scatter — happens inside one PREP_BO/FINI_BO pair,
@@ -1579,14 +1599,8 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
      * row-major tensor and the check reads it there, at the cost of one bracket the join
      * otherwise never pays. */
     if ((in || (h->cube_in && h->src.ptr)) &&
-        r76p_lagcheck_on() && r76p_lag_observable(&h->d)) {
-        unsigned cap = h->oh * h->ow;
-        lagpos = (struct r76p_lag_pos *)malloc((size_t)cap * sizeof *lagpos);
-        if (lagpos) nlag = r76p_lag_positions(h, lagpos, cap);
-        else        ROCKET_LOGW("%s: no memory for the %u-position divisor-lag list; "
-                                "the padded-average lag check is OFF for this call\n",
-                                entry, cap);
-    }
+        r76p_lagcheck_on() && r76p_lag_observable(&h->d))
+        nlag = h->lag_npos;
     /* `attempt` counts POISONING redos, each of which cycles the power domain. A LAG redo
      * spends nothing but a submit and is counted separately, against its own budget. */
     for (attempt = 0; attempt < attempts; ) {
@@ -1661,7 +1675,7 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
             struct r76p_lag_score sc;
             double tl = R76P_T(prof);
             if (!in) rocket_bo_prep(fd, &h->src, 0, 2000000000ull);
-            ok = r76p_divisor_ok(h, in, (const int8_t *)osurf->ptr + ooff, lagpos, nlag,
+            ok = r76p_divisor_ok(h, in, (const int8_t *)osurf->ptr + ooff, h->lag_pos, nlag,
                                  &sc);
             if (!in) rocket_bo_fini(fd, &h->src);
             R76P_ACC(prof, lag_us, tl);
@@ -1708,7 +1722,6 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
         confirmed += rocket_rk3576_power_idle();
     }
 out:
-    free(lagpos);
     if (rc != ROCKET_OK) {
         /* Every failing path above closes the bracket before it leaves; this keeps one
          * added later from leaking it. */
@@ -1798,6 +1811,7 @@ void rocket_pool_int8_free_rk3576(int fd, rocket_pool_int8_rk3576_handle *h)
     if (h->rc.ptr)  rocket_bo_free(fd, &h->rc);
     if (h->out.ptr) rocket_bo_free(fd, &h->out);
     if (h->in.ptr)  rocket_bo_free(fd, &h->in);
+    free(h->lag_pos);
     free(h);
 }
 

@@ -19,6 +19,7 @@
 #include "rocket_npu.h"
 #include "rocket_pool.h"
 #include "npu_matmul.h"   /* feature_index (NC1HWC2 cube index) */
+#include "rocket_cube.h"         /* the plane <-> cube-group transposes */
 #include "rocket_op.h"      /* the shared one-shot scaffolding */
 #include "rocket_log.h"     // centralized log channel
 
@@ -395,16 +396,27 @@ int rocket_pool_fp16(int fd, const rocket_pool_desc *d, const _Float16 *in, _Flo
 
     /* scatter each band's input columns -> its own NC1HWC2 cube (C2=8) */
     rocket_bo_prep(fd, &in_bo, 1, 0);
-    memset(in_bo.ptr, 0, in_bo.size);
     for (unsigned s = 0; s < nb; s++) {
         const band_t *b = &bd[s];
-        _Float16 *dst = (_Float16 *)in_bo.ptr + b->in_off;
-        for (int c = 0; c < C; c++)
-            for (int h = 0; h < IH; h++)
-                for (int w = 0; w < (int)b->iw; w++)
-                    dst[feature_index(C, IH, (int)b->iw, 8, c + 1, h + 1, w + 1)] =
-                        in[((size_t)c * IH + h) * IW + b->col + (unsigned)w];
+        /* feature_index()'s layout, (c/8, h, w, c%8), eight channels a pass. A band as wide as
+         * the plane is contiguous in it, and a narrower one is contiguous a row at a time. A
+         * partial group's dead lanes are written zero. */
+        const int whole   = b->iw == (unsigned)IW;       /* not `rows == 1`: a band of one row */
+        const size_t rows = whole ? 1 : (size_t)IH;
+        const size_t run  = whole ? (size_t)IH * IW : b->iw;
+        for (int g = 0; g < C1; g++) {
+            const int nc = C - g * C2 < C2 ? C - g * C2 : C2;
+            uint16_t *dst = (uint16_t *)in_bo.ptr + b->in_off + (size_t)g * IH * b->iw * C2;
+            for (size_t r = 0; r < rows; r++) {
+                const uint16_t *pl[8];
+                for (int j = 0; j < nc; j++)
+                    pl[j] = (const uint16_t *)(in + ((size_t)(g * C2 + j) * IH + r) * IW + b->col);
+                rc_planes_to_group8_u16(dst + r * run * C2, pl, nc, run);
+            }
+        }
     }
+    /* The bands cover the BO's front whole; what is left is its slack. */
+    memset((_Float16 *)in_bo.ptr + in_elems, 0, in_bo.size - in_elems * sizeof(_Float16));
     rocket_bo_fini(fd, &in_bo);
 
     /* one program per band, each in its own 16-byte-aligned slot of the regcmd BO */
@@ -467,12 +479,20 @@ int rocket_pool_fp16(int fd, const rocket_pool_desc *d, const _Float16 *in, _Flo
     }
     for (unsigned s = 0; s < nb; s++) {
         const band_t *b = &bd[s];
-        const _Float16 *src = (const _Float16 *)out_bo.ptr + b->out_off;
-        for (int c = 0; c < C; c++)
-            for (int oh = 0; oh < OH; oh++)
-                for (int ow = 0; ow < (int)b->ow; ow++)
-                    out[((size_t)c * OH + oh) * OW + b->x0 + (unsigned)ow] =
-                        src[feature_index(C, OH, (int)b->ow, 8, c + 1, oh + 1, ow + 1)];
+        const int whole   = b->ow == (unsigned)OW;
+        const size_t rows = whole ? 1 : (size_t)OH;
+        const size_t run  = whole ? (size_t)OH * OW : b->ow;
+        for (int g = 0; g < C1; g++) {
+            const int nc = C - g * C2 < C2 ? C - g * C2 : C2;
+            const uint16_t *src = (const uint16_t *)out_bo.ptr + b->out_off +
+                                  (size_t)g * OH * b->ow * C2;
+            for (size_t r = 0; r < rows; r++) {
+                uint16_t *pl[8];
+                for (int j = 0; j < nc; j++)
+                    pl[j] = (uint16_t *)(out + ((size_t)(g * C2 + j) * OH + r) * OW + b->x0);
+                rc_group8_to_planes_u16(pl, nc, src + r * run * C2, run);
+            }
+        }
     }
     rocket_bo_fini(fd, &out_bo);
     rc = 0;
