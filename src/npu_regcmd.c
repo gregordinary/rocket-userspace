@@ -148,19 +148,19 @@ static pthread_once_t g_diag_once = PTHREAD_ONCE_INIT;
 static void diag_read(void)
 {
     const char *e;
-    if ((e = getenv("ROCKET_CNA_CLK_GATE")))     g_diag.clk_gate    = (long)(strtoul(e, NULL, 0) & 0x17);
-    if ((e = getenv("ROCKET_CORE_SOFT_GATING"))) g_diag.soft_gating = (long)(strtoul(e, NULL, 0) & 0x3F);
-    if ((e = getenv("ROCKET_CORE_MAC_GATING")))  g_diag.mac_gating  = (long)(strtoul(e, NULL, 0) & 0x7FFFFFF);
-    if ((e = getenv("ROCKET_CORE_3030")))        g_diag.core_3030   = (long)(strtoul(e, NULL, 0) & 0xFFFFFFFF);
-    if ((e = getenv("ROCKET_MM_MWIDTH")))        g_diag.mm_mwidth   = atoi(e) != 0;
-    if ((e = getenv("ROCKET_MM_SURF_TRUNC")))    g_diag.mm_surf_trunc = atoi(e) != 0;
-    if ((e = getenv("ROCKET_MM_GRAINS")))        g_diag.mm_grains   = (long)(strtoul(e, NULL, 0) & 0x3FF);
-    if ((e = getenv("ROCKET_MM_LINE_STRIDE")))   g_diag.mm_line     = (long)(strtoul(e, NULL, 0) & 0xFFFFFFF);
-    if ((e = getenv("ROCKET_MM_SURF_PER_M"))) {
+    if ((e = getenv("ROCKET_CNA_CLK_GATE")) && *e)     g_diag.clk_gate    = (long)(strtoul(e, NULL, 0) & 0x17);
+    if ((e = getenv("ROCKET_CORE_SOFT_GATING")) && *e) g_diag.soft_gating = (long)(strtoul(e, NULL, 0) & 0x3F);
+    if ((e = getenv("ROCKET_CORE_MAC_GATING")) && *e)  g_diag.mac_gating  = (long)(strtoul(e, NULL, 0) & 0x7FFFFFF);
+    if ((e = getenv("ROCKET_CORE_3030")) && *e)        g_diag.core_3030   = (long)(strtoul(e, NULL, 0) & 0xFFFFFFFF);
+    if ((e = getenv("ROCKET_MM_MWIDTH")) && *e)        g_diag.mm_mwidth   = atoi(e) != 0;
+    if ((e = getenv("ROCKET_MM_SURF_TRUNC")) && *e)    g_diag.mm_surf_trunc = atoi(e) != 0;
+    if ((e = getenv("ROCKET_MM_GRAINS")) && *e)        g_diag.mm_grains   = (long)(strtoul(e, NULL, 0) & 0x3FF);
+    if ((e = getenv("ROCKET_MM_LINE_STRIDE")) && *e)   g_diag.mm_line     = (long)(strtoul(e, NULL, 0) & 0xFFFFFFF);
+    if ((e = getenv("ROCKET_MM_SURF_PER_M")) && *e) {
         g_diag.mm_surf_per_m = strtol(e, NULL, 0);
         g_diag.mm_surf_per_m_set = 1;
     }
-    if ((e = getenv("ROCKET_CONV_SURF_TRUNC")))  g_diag.conv_surf_trunc = atoi(e) != 0;
+    if ((e = getenv("ROCKET_CONV_SURF_TRUNC")) && *e)  g_diag.conv_surf_trunc = atoi(e) != 0;
 }
 
 static void diag_once(void) { pthread_once(&g_diag_once, diag_read); }
@@ -169,13 +169,13 @@ static void diag_once(void) { pthread_once(&g_diag_once, diag_read); }
 static unsigned long env_ul(const char *name, unsigned long def)
 {
     const char *e = getenv(name);
-    return e ? strtoul(e, NULL, 0) : def;
+    return e && *e ? strtoul(e, NULL, 0) : def;
 }
 
 static long env_l(const char *name, long def)
 {
     const char *e = getenv(name);
-    return e ? strtol(e, NULL, 0) : def;
+    return e && *e ? strtol(e, NULL, 0) : def;
 }
 
 /* ============================================================================
@@ -683,7 +683,7 @@ static void mm_task_init(struct conv_task *t, const gemm_params_t *p)
     t->cvt.scale = 1;
     t->matmul_diag = 1;
     const char *e = getenv("ROCKET_FC_DATA_BANK");
-    if (e) t->fc_data_bank = (unsigned)atoi(e) & 0x7;
+    if (e && *e) t->fc_data_bank = (unsigned)atoi(e) & 0x7;
 }
 
 /* The CBUF split: the input cube's banks, then the weights' from the rest, the split Mesa's
@@ -902,13 +902,13 @@ int gen_gemm_int8(gemm_params_t *p)
     if (deq) {
         t.fp16_out = deq_prec == PREC_FP16;
         t.cvt.cvt_type = 1;
-        if ((e = getenv("ROCKET_INT8_DEQ_SCALE")))      t.cvt.scale     = (uint16_t)strtoul(e, NULL, 0);
-        if ((e = getenv("ROCKET_INT8_DEQ_SHIFT")))      t.cvt.shift     = (uint8_t)strtoul(e, NULL, 0);
-        if ((e = getenv("ROCKET_INT8_DEQ_MINEXP")))     t.cvt.minus_exp = (uint8_t)strtoul(e, NULL, 0);
-        if ((e = getenv("ROCKET_INT8_DEQ_CVTTYPE")))    t.cvt.cvt_type  = (uint8_t)(strtoul(e, NULL, 0) & 1);
-        if ((e = getenv("ROCKET_INT8_DEQ_OFFSET")))     t.cvt.offset    = (uint32_t)strtol(e, NULL, 0);
-        if ((e = getenv("ROCKET_INT8_DEQ_FP32TOFP16"))) t.fp16_out    = (int)(strtoul(e, NULL, 0) & 1);
-        if ((e = getenv("ROCKET_INT8_DEQ_BNMUL"))) {
+        if ((e = getenv("ROCKET_INT8_DEQ_SCALE")) && *e)      t.cvt.scale     = (uint16_t)strtoul(e, NULL, 0);
+        if ((e = getenv("ROCKET_INT8_DEQ_SHIFT")) && *e)      t.cvt.shift     = (uint8_t)strtoul(e, NULL, 0);
+        if ((e = getenv("ROCKET_INT8_DEQ_MINEXP")) && *e)     t.cvt.minus_exp = (uint8_t)strtoul(e, NULL, 0);
+        if ((e = getenv("ROCKET_INT8_DEQ_CVTTYPE")) && *e)    t.cvt.cvt_type  = (uint8_t)(strtoul(e, NULL, 0) & 1);
+        if ((e = getenv("ROCKET_INT8_DEQ_OFFSET")) && *e)     t.cvt.offset    = (uint32_t)strtol(e, NULL, 0);
+        if ((e = getenv("ROCKET_INT8_DEQ_FP32TOFP16")) && *e) t.fp16_out    = (int)(strtoul(e, NULL, 0) & 1);
+        if ((e = getenv("ROCKET_INT8_DEQ_BNMUL")) && *e) {
             t.bn_operand = (uint16_t)strtoul(e, NULL, 0);
             t.bn_mul = 1;
         }
@@ -936,17 +936,17 @@ int gen_gemm_int8(gemm_params_t *p)
             DPU_RDMA_RDMA_FEATURE_MODE_CFG_PROC_PRECISION(prec));
     }
 
-    if ((e = getenv("ROCKET_I8_FDBANK_EXTRA"))) {
+    if ((e = getenv("ROCKET_I8_FDBANK_EXTRA")) && *e) {
         int nb = (int)t.data_bank + atoi(e);
         if (nb < 1) nb = 1;
         if (nb > (int)CBUF_BANKS - 1) nb = (int)CBUF_BANKS - 1;
         t.data_bank = (unsigned)nb;
         t.weight_bank = CBUF_BANKS - (unsigned)nb;
     }
-    if ((e = getenv("ROCKET_I8_GRAINS")))     t.grains       = (uint16_t)strtoul(e, NULL, 0);
-    if ((e = getenv("ROCKET_I8_SURF")))       t.surf_stride  = (int32_t)strtol(e, NULL, 0);
-    if ((e = getenv("ROCKET_I8_ENTRIES")))    t.data_entries = (uint16_t)strtoul(e, NULL, 0);
-    if ((e = getenv("ROCKET_I8_LINESTRIDE"))) t.line_stride  = (uint32_t)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_I8_GRAINS")) && *e)     t.grains       = (uint16_t)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_I8_SURF")) && *e)       t.surf_stride  = (int32_t)strtol(e, NULL, 0);
+    if ((e = getenv("ROCKET_I8_ENTRIES")) && *e)    t.data_entries = (uint16_t)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_I8_LINESTRIDE")) && *e) t.line_stride  = (uint32_t)strtoul(e, NULL, 0);
     return mm_emit(p, &t);
 }
 
@@ -1170,7 +1170,7 @@ static int conv_common(struct conv_task *t, const conv_params_t *p, int depthwis
     t->in_prec = t->proc_prec = t->core_prec = prec;
     t->dpu_in_prec = t->dpu_proc_prec = prec;
     t->grains = (uint16_t)(p->ih + 1);
-    if ((e = getenv("ROCKET_CONV_GRAINS"))) t->grains = (uint16_t)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_CONV_GRAINS")) && *e) t->grains = (uint16_t)strtoul(e, NULL, 0);
 
     unsigned sx = p->stride_x, sy = p->stride_y;
     if (getenv("ROCKET_CONV_STRIDE_SWAP")) { unsigned s = sx; sx = sy; sy = s; }
@@ -1225,7 +1225,7 @@ static void conv_finish(struct conv_task *t, unsigned per_entry)
 {
     const char *e;
     t->data_entries = (uint16_t)ceil_div(t->in_w * t->in_c, per_entry);
-    if ((e = getenv("ROCKET_CONV_DENTRIES"))) t->data_entries = (uint16_t)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_CONV_DENTRIES")) && *e) t->data_entries = (uint16_t)strtoul(e, NULL, 0);
     t->line_stride = t->in_w * 4;
     t->surf_stride = conv_surf_stride(t->line_stride, t->in_h);
 }
@@ -1284,7 +1284,7 @@ static int conv_fp16(conv_params_t *p, int depthwise)
     }
 
     unsigned group = p->dw_group ? p->dw_group : 32;
-    if ((e = getenv("ROCKET_CONV_DW_GROUP"))) group = (unsigned)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_CONV_DW_GROUP")) && *e) group = (unsigned)strtoul(e, NULL, 0);
     if (!group) group = 32;
     if ((rc = conv_weights(&t, p, depthwise, 2, group))) return rc;
     conv_finish(&t, 32);
@@ -1301,8 +1301,8 @@ static int conv_fp16(conv_params_t *p, int depthwise)
         t.od_bypass = 0;
         t.surf_add *= 2;
         t.ow_op = 0x80;
-        if ((e = getenv("ROCKET_CONV_DW_SIZEE"))) t.size_e = (unsigned)strtoul(e, NULL, 0) & 0x7;
-        if ((e = getenv("ROCKET_CONV_DW_BSOWOP"))) t.ow_op = (uint32_t)strtoul(e, NULL, 0);
+        if ((e = getenv("ROCKET_CONV_DW_SIZEE")) && *e) t.size_e = (unsigned)strtoul(e, NULL, 0) & 0x7;
+        if ((e = getenv("ROCKET_CONV_DW_BSOWOP")) && *e) t.ow_op = (uint32_t)strtoul(e, NULL, 0);
         if (getenv("ROCKET_CONV_DW_OCPAD")) {
             unsigned oc = ceil_div(p->oc, 32) * 32;
             if (p->oc <= 32) oc *= 2;
@@ -1392,7 +1392,7 @@ static int conv_int8(conv_params_t *p, int depthwise)
     if (rc) return rc;
 
     unsigned group = p->dw_group ? p->dw_group : 64;
-    if ((e = getenv("ROCKET_CONV_DW_GROUP"))) group = (unsigned)strtoul(e, NULL, 0);
+    if ((e = getenv("ROCKET_CONV_DW_GROUP")) && *e) group = (unsigned)strtoul(e, NULL, 0);
     if (!group) group = 64;
     if ((rc = conv_weights(&t, p, depthwise, 1, group))) return rc;
 
@@ -1403,7 +1403,7 @@ static int conv_int8(conv_params_t *p, int depthwise)
     }
     t.data_bank += 1;
     t.weight_bank = CBUF_BANKS - t.data_bank;
-    if ((e = getenv("ROCKET_CONV_I8_FDBANK_EXTRA"))) {
+    if ((e = getenv("ROCKET_CONV_I8_FDBANK_EXTRA")) && *e) {
         int nb = (int)t.data_bank + atoi(e);
         if (nb < 1) nb = 1;
         if (nb > (int)CBUF_BANKS - 1) nb = (int)CBUF_BANKS - 1;
@@ -1429,10 +1429,10 @@ static int conv_int8(conv_params_t *p, int depthwise)
             t.size_e = 3;
             t.surf_add = t.dst_surf_stride * 4;
         }
-        if ((e = getenv("ROCKET_CONV_DW_SIZEE"))) t.size_e = (unsigned)strtoul(e, NULL, 0) & 0x7;
-        if ((e = getenv("ROCKET_CONV_DW_SURF_MULT")))
+        if ((e = getenv("ROCKET_CONV_DW_SIZEE")) && *e) t.size_e = (unsigned)strtoul(e, NULL, 0) & 0x7;
+        if ((e = getenv("ROCKET_CONV_DW_SURF_MULT")) && *e)
             t.surf_add = t.dst_surf_stride * (uint32_t)strtoul(e, NULL, 0);
-        if ((e = getenv("ROCKET_CONV_DW_BSOWOP"))) t.ow_op = (uint32_t)strtoul(e, NULL, 0);
+        if ((e = getenv("ROCKET_CONV_DW_BSOWOP")) && *e) t.ow_op = (uint32_t)strtoul(e, NULL, 0);
     }
     return conv_emit(p, &t);
 }

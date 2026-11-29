@@ -203,7 +203,7 @@ static inline size_t bank_round(size_t n) { return (n + CBUF_BANK - 1) & ~((size
 static int conv_dw_group(void)
 {
     const char *e = getenv("ROCKET_CONV_DW_GROUP");
-    int g = e ? atoi(e) : 32;
+    int g = e && *e ? atoi(e) : 32;
     return g > 0 ? g : 32;
 }
 
@@ -219,7 +219,7 @@ static int conv_dw_group(void)
 static size_t dw_feat_budget(void)
 {
     const char *e = getenv("ROCKET_CONV_DW_FEAT_BANKS");
-    int banks = e ? atoi(e) : (CONV_FEAT_BUDGET / CBUF_BANK);   /* default 8 */
+    int banks = e && *e ? atoi(e) : (CONV_FEAT_BUDGET / CBUF_BANK);   /* default 8 */
     if (banks < 1)  banks = 1;
     if (banks > 11) banks = 11;                                 /* leave >=1 bank for weight */
     return (size_t)banks * CBUF_BANK;
@@ -2895,7 +2895,7 @@ static int dw_perc_min_c(void)
     static _Atomic int v = -1;
     if (v < 0) {
         const char *e = getenv("ROCKET_DW_PERC_MIN_C");
-        int x = e ? atoi(e) : 2048;
+        int x = e && *e ? atoi(e) : 2048;
         v = x < 1 ? 1 : (x > 32767 ? 32767 : x);
     }
     return v;

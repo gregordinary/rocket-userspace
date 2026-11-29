@@ -486,8 +486,9 @@ static size_t r76_bo_pool_cap(void)
     long c = atomic_load_explicit(&v, memory_order_relaxed);
     if (c < 0) {
         const char *e = getenv("ROCKET_RK3576_BO_POOL_MB");
-        long mb = e ? atol(e) : 64;
+        long mb = e && *e ? strtol(e, NULL, 10) : 64;
         if (mb < 0) mb = 0;
+        if (mb > LONG_MAX >> 20) mb = LONG_MAX >> 20;   /* the byte count is a long */
         c = mb << 20;
         atomic_store_explicit(&v, c, memory_order_relaxed);
     }

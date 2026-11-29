@@ -685,7 +685,7 @@ rocket_mb_ctx *rocket_modernbert_ctx_create(const rocket_modernbert_model *m, in
     }
     {
         const char *bt = getenv("ROCKET_MB_BAND_TILE");
-        c->band_tile = bt ? atoi(bt) : 128;
+        c->band_tile = bt && *bt ? atoi(bt) : 128;
         if (c->band_tile < 0) c->band_tile = 0;
     }
     c->wmax = 3 * m->d;

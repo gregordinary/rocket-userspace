@@ -176,7 +176,7 @@ static int pin_at_create(void)
     int v = atomic_load_explicit(&on, memory_order_relaxed);
     if (v < 0) {
         const char *e = getenv("ROCKET_PIN_AT_CREATE");
-        v = !(e && atoi(e) == 0);
+        v = !(e && *e && atoi(e) == 0);
         atomic_store_explicit(&on, v, memory_order_relaxed);
     }
     return v;

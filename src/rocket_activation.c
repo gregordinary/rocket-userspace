@@ -256,7 +256,7 @@ static void lut_fill_split(uint16_t lut[1026], const struct lut_fn *f, double st
 static long lut_shifted_floor(void)
 {
     const char *e = getenv("ROCKET_LUT_QFLOOR");
-    return e ? strtol(e, NULL, 0) : 1;
+    return e && *e ? strtol(e, NULL, 0) : 1;
 }
 
 /* The SHIFTED plan. LO entry 513 + j samples x = x_lo + j * (x_hi - x_lo) / 512. */
@@ -380,9 +380,9 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
         double x_lo, x_hi, out_lo; int Sexp;
         if (act_shifted_domain(kind, &x_lo, &x_hi, &out_lo, &Sexp)) {
             const char *e;
-            if ((e = getenv("ROCKET_LUT_XLO")))  x_lo = atof(e);
-            if ((e = getenv("ROCKET_LUT_XHI")))  x_hi = atof(e);
-            if ((e = getenv("ROCKET_LUT_SEXP"))) Sexp = atoi(e);
+            if ((e = getenv("ROCKET_LUT_XLO")) && *e)  x_lo = atof(e);
+            if ((e = getenv("ROCKET_LUT_XHI")) && *e)  x_hi = atof(e);
+            if ((e = getenv("ROCKET_LUT_SEXP")) && *e) Sexp = atoi(e);
             const double S = (double)(1u << Sexp);
             const double scale = 16384.0 / (x_hi - x_lo);
             build_lut_shifted(kind, x_lo, x_hi, out_lo, S, lut);
@@ -390,8 +390,8 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
             ep->bn_alu_cfg        = fp32_bits(-x_lo * scale);     /* index = (x-x_lo)*scale */
             ep->out_cvt_minus_exp = (uint8_t)lround(15.0 - log2(S));
             ep->out_cvt_offset    = (uint32_t)(int32_t)lround(out_lo * 32768.0 / S);
-            if ((e = getenv("ROCKET_LUT_OFFSET"))) ep->out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
-            if ((e = getenv("ROCKET_LUT_MINEXP"))) ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
+            if ((e = getenv("ROCKET_LUT_OFFSET")) && *e) ep->out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
+            if ((e = getenv("ROCKET_LUT_MINEXP")) && *e) ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
             return 0;
         }
     }
@@ -422,8 +422,8 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
         default: return ROCKET_E_UNSUPPORTED;
         }
         { const char *e;
-          if ((e=getenv("ROCKET_LUT_XLO"))) x_lo=atof(e);
-          if ((e=getenv("ROCKET_LUT_XHI"))) x_hi=atof(e); }
+          if ((e = getenv("ROCKET_LUT_XLO")) && *e) x_lo=atof(e);
+          if ((e = getenv("ROCKET_LUT_XHI")) && *e) x_hi=atof(e); }
         double scale = 16384.0 / (x_hi - x_lo);
         build_lut_shifted(kind, x_lo, x_hi, out_lo, S, lut);
         ep->bn_mul_operand    = fp16_bits(scale);
@@ -439,10 +439,10 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
         ep->out_cvt_minus_exp = (uint8_t)lround(15.0 - log2(S));
         ep->out_cvt_offset    = (uint32_t)(int32_t)lround(out_lo * 32768.0 / S);
         { const char *e;
-          if ((e=getenv("ROCKET_LUT_BNALU")))  ep->bn_alu_cfg     = (uint32_t)strtoul(e, NULL, 0);
-          if ((e=getenv("ROCKET_LUT_BNMUL")))  ep->bn_mul_operand = (uint16_t)strtoul(e, NULL, 0);
-          if ((e=getenv("ROCKET_LUT_OFFSET"))) ep->out_cvt_offset = (uint32_t)strtol(e, NULL, 0);
-          if ((e=getenv("ROCKET_LUT_MINEXP"))) ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0); }
+          if ((e = getenv("ROCKET_LUT_BNALU")) && *e)  ep->bn_alu_cfg     = (uint32_t)strtoul(e, NULL, 0);
+          if ((e = getenv("ROCKET_LUT_BNMUL")) && *e)  ep->bn_mul_operand = (uint16_t)strtoul(e, NULL, 0);
+          if ((e = getenv("ROCKET_LUT_OFFSET")) && *e) ep->out_cvt_offset = (uint32_t)strtol(e, NULL, 0);
+          if ((e = getenv("ROCKET_LUT_MINEXP")) && *e) ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0); }
         return 0;
     }
 
@@ -461,9 +461,9 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
     default: return ROCKET_E_UNSUPPORTED;
     }
     { const char *e;
-      if ((e = getenv("ROCKET_LUT_IDXSCALE"))) index_scale = atof(e);
-      if ((e = getenv("ROCKET_LUT_LO")))       lo          = atof(e);
-      if ((e = getenv("ROCKET_LUT_SEXP")))     Sexp        = atoi(e); }
+      if ((e = getenv("ROCKET_LUT_IDXSCALE")) && *e) index_scale = atof(e);
+      if ((e = getenv("ROCKET_LUT_LO")) && *e)       lo          = atof(e);
+      if ((e = getenv("ROCKET_LUT_SEXP")) && *e)     Sexp        = atoi(e); }
     const double S = (double)(1u << Sexp);
     build_lut_affine(kind, index_scale, lo, lo + S, lut);
     ep->bn_mul_operand    = fp16_bits(index_scale);
@@ -472,13 +472,13 @@ int rocket_lut_epilogue_build(int kind, uint16_t *lut, lut_epilogue_t *ep)
     ep->le_slope_scale = le_slope_sc; ep->le_slope_shift = le_slope_sh;
     ep->lo_slope_scale = lo_slope_sc; ep->lo_slope_shift = lo_slope_sh;
     { const char *e;
-      if ((e = getenv("ROCKET_LUT_OFFSET")))  ep->out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_MINEXP")))  ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_SCALE")))   ep->out_cvt_scale     = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_BNMUL")))   ep->bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_LESLOPE"))) ep->le_slope_scale    = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_LOSLOPE"))) ep->lo_slope_scale    = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_LOSHIFT"))) ep->lo_slope_shift    = (uint8_t)strtoul(e, NULL, 0); }
+      if ((e = getenv("ROCKET_LUT_OFFSET")) && *e)  ep->out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_MINEXP")) && *e)  ep->out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_SCALE")) && *e)   ep->out_cvt_scale     = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_BNMUL")) && *e)   ep->bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_LESLOPE")) && *e) ep->le_slope_scale    = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_LOSLOPE")) && *e) ep->lo_slope_scale    = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_LOSHIFT")) && *e) ep->lo_slope_shift    = (uint8_t)strtoul(e, NULL, 0); }
     return 0;
 }
 
@@ -690,10 +690,10 @@ int rocket_activation_fp16(int fd, int kind, const _Float16 *in, _Float16 *out, 
     /* HW-RE sweep knobs (env): override the OUT_CVT affine + index scale without a
      * recompile, to pin the DPU output-converter semantics for the signed kinds. */
     { const char *e;
-      if ((e = getenv("ROCKET_LUT_OFFSET")))  p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_MINEXP")))  p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_SCALE")))   p.out_cvt_scale     = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_BNMUL")))   p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0); }
+      if ((e = getenv("ROCKET_LUT_OFFSET")) && *e)  p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_MINEXP")) && *e)  p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_SCALE")) && *e)   p.out_cvt_scale     = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_BNMUL")) && *e)   p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0); }
 
     return run_dpu_lut(fd, &p, in, out, n);   /* alloc + lay input + submit + read back */
 }
@@ -710,7 +710,7 @@ int rocket_leaky_relu_fp16(int fd, float alpha, const _Float16 *in, _Float16 *ou
      * the table edge (a slope-extrapolation refinement is a follow-on). The LE/LO mux
      * glitches at exactly x=0 (sign-based — see below); repaired on the host after readback. */
     double R = 16.0;
-    { const char *e = getenv("ROCKET_LEAKY_R"); if (e) { double r = atof(e); if (r >= 1.0) R = r; } }
+    { const char *e = getenv("ROCKET_LEAKY_R"); if (e && *e) { double r = atof(e); if (r >= 1.0) R = r; } }
     const double index_scale = 16384.0 / R;
 
     /* Output span [-R*alpha, R]; S = smallest power of two covering it (exact OUT_CVT). */
@@ -740,10 +740,10 @@ int rocket_leaky_relu_fp16(int fd, float alpha, const _Float16 *in, _Float16 *ou
     /* slopes left 0: |x|>R saturates at the table edge (rare post-norm). */
 
     { const char *e;   /* RE/tuning knobs (shared names with the smooth single-pass path) */
-      if ((e = getenv("ROCKET_LUT_OFFSET")))  p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_MINEXP")))  p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_BNMUL")))   p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_BNALU")))   p.bn_alu_cfg        = (uint32_t)strtoul(e, NULL, 0); }
+      if ((e = getenv("ROCKET_LUT_OFFSET")) && *e)  p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_MINEXP")) && *e)  p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_BNMUL")) && *e)   p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_BNALU")) && *e)   p.bn_alu_cfg        = (uint32_t)strtoul(e, NULL, 0); }
 
     int r = run_dpu_lut(fd, &p, in, out, n);
     if (r) return r;
@@ -911,7 +911,7 @@ static int elu_run(int fd, double alpha, double lambda, const _Float16 *in, _Flo
      * captured since e^-8~3e-4). scale = 16384/(2R); x=0 -> index 8192 (the middle sample, the
      * kink), interior. |x|>R saturates at the table edge (the positive tail is linear). */
     double R = 8.0;
-    { const char *e = getenv("ROCKET_ELU_R"); if (e) { double r = atof(e); if (r >= 1.0) R = r; } }
+    { const char *e = getenv("ROCKET_ELU_R"); if (e && *e) { double r = atof(e); if (r >= 1.0) R = r; } }
     const double x_lo = -R, x_hi = R;
     const double scale = 16384.0 / (x_hi - x_lo);
 
@@ -943,9 +943,9 @@ static int elu_run(int fd, double alpha, double lambda, const _Float16 *in, _Flo
     p.lo_index_select   = 5;
 
     { const char *e;   /* OUT_CVT RE knobs (shared names with the other LUT paths) */
-      if ((e = getenv("ROCKET_LUT_OFFSET"))) p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_MINEXP"))) p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
-      if ((e = getenv("ROCKET_LUT_BNMUL")))  p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0); }
+      if ((e = getenv("ROCKET_LUT_OFFSET")) && *e) p.out_cvt_offset    = (uint32_t)strtol(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_MINEXP")) && *e) p.out_cvt_minus_exp = (uint8_t)strtoul(e, NULL, 0);
+      if ((e = getenv("ROCKET_LUT_BNMUL")) && *e)  p.bn_mul_operand    = (uint16_t)strtoul(e, NULL, 0); }
 
     int r = run_dpu_lut(fd, &p, in, out, n);
     if (r) return r;

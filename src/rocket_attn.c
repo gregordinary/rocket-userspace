@@ -47,7 +47,7 @@ static _Atomic int g_attn_host_sm = -1;
 static int attn_host_softmax_env(int dflt)
 {
     const char *e = getenv("ROCKET_ATTN_HOST_SOFTMAX");
-    return e ? (atoi(e) != 0) : dflt;
+    return e && *e ? (atoi(e) != 0) : dflt;
 }
 static void host_softmax_rows(int M, int N, const _Float16 *in, _Float16 *out){
     for (int m = 0; m < M; m++) {
@@ -367,7 +367,7 @@ static int fa_host_softmax(void)
 static int fa_chain(void)
 {
     static _Atomic int v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_FA_CHAIN"); v = e ? atoi(e) : 1; }
+    if (v < 0) { const char *e = getenv("ROCKET_FA_CHAIN"); v = e && *e ? atoi(e) : 1; }
     return v;
 }
 
@@ -388,7 +388,7 @@ static int fa_chain(void)
 static long fa_chain_elems(void)
 {
     static _Atomic long v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_FA_CHAIN_ELEMS"); v = e ? atol(e) : (32L << 20); if (v < 1) v = 1; }
+    if (v < 0) { const char *e = getenv("ROCKET_FA_CHAIN_ELEMS"); v = e && *e ? atol(e) : (32L << 20); if (v < 1) v = 1; }
     return v;
 }
 
@@ -407,14 +407,14 @@ static long fa_chain_elems(void)
 static int fa_rowmajor(void)
 {
     static _Atomic int v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_FA_ROWMAJOR"); v = e ? atoi(e) : 1; }
+    if (v < 0) { const char *e = getenv("ROCKET_FA_ROWMAJOR"); v = e && *e ? atoi(e) : 1; }
     return v;
 }
 
 static long fa_rm_max_row(void)
 {
     static _Atomic long v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_FA_RM_MAX_ROW"); v = e ? atol(e) : 4096; }
+    if (v < 0) { const char *e = getenv("ROCKET_FA_RM_MAX_ROW"); v = e && *e ? atol(e) : 4096; }
     return v;
 }
 
@@ -441,10 +441,10 @@ static long fa_rm_max_row(void)
 static int fa_tile_kv_width(int kv_padded)
 {
     const char *ek = getenv("ROCKET_FA_TILE_KV");
-    int kb = ek ? atoi(ek) : ROCKET_FA_TILE_KV_DEFAULT;
+    int kb = ek && *ek ? atoi(ek) : ROCKET_FA_TILE_KV_DEFAULT;
     if (kb <= 0) return 0;
     const char *em = getenv("ROCKET_FA_TILE_MIN_KV");
-    int min_kv = em ? atoi(em) : ROCKET_FA_TILE_MIN_KV_DEFAULT;
+    int min_kv = em && *em ? atoi(em) : ROCKET_FA_TILE_MIN_KV_DEFAULT;
     if (kv_padded <= min_kv) return 0;
     int kbp = (kb + 31) & ~31;
     if (kbp < 32) kbp = 32;
@@ -715,7 +715,7 @@ typedef _Float16 fa_h4 __attribute__((vector_size(8)));
 static int fa_fused_softmax(void)
 {
     static _Atomic int v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_FA_FUSED_SOFTMAX"); v = e ? atoi(e) : 1; }
+    if (v < 0) { const char *e = getenv("ROCKET_FA_FUSED_SOFTMAX"); v = e && *e ? atoi(e) : 1; }
     return v;
 }
 

@@ -977,7 +977,8 @@ pass to a context, which the library does not read. `sudo` strips the environmen
 Values parse in one of three ways, and a row says which where it matters. A presence switch
 acts on any value, `0` included. An integer switch reads its value as a number, so `on`, `off`
 and `yes` all read as `0`. A leading-zero switch turns off only on a value that begins with
-`0`, so `off` leaves it on.
+`0`, so `off` leaves it on. An integer variable set to the empty string reads as unset. A
+presence switch set to the empty string is on.
 
 About 150 more variables override one register field each, for the reverse-engineering probes,
 and are not listed. A caller has no reason to set them.
@@ -988,7 +989,7 @@ and are not listed. A caller has no reason to set them.
 |---|---|---|
 | `ROCKET_DEV` | `/dev/accel/accel0` | The device node `rocket_open()` opens, for a board with more than one NPU or a test rig. An empty value selects the default |
 | `ROCKET_CHIP` | auto | Forces the hardware profile by name, `rk3588` or `rk3576`, instead of the device tree's `compatible`. Any other name warns and selects `rk3588`. Read once. Caution: forced to `rk3588` on RK3576 silicon, the RK3588 generators no longer refuse, and their jobs complete with the output unwritten. See Chip selection |
-| `ROCKET_WAIT_MS` | `8000` | The fence deadline, in milliseconds, of the RK3588 matmul entries: one-shot, context, resident int8 and int4, and bf16. A value below 1 selects 8000. The convolution and RK3576 paths wait a fixed 2 s. Read once |
+| `ROCKET_WAIT_MS` | `8000` | The fence deadline, in milliseconds, of the RK3588 matmul entries: one-shot, context, resident int8 and int4, and bf16. A value below 1 selects 8000, and a value whose nanoseconds leave the range is the longest wait. The convolution and RK3576 paths wait a fixed 2 s. Read once |
 | `ROCKET_SLOW_WAIT_MS` | per SoC: 450 RK3588, 110 RK3576 | The slow-wait mark, in milliseconds. A fenced wait that reaches it logs a warning naming the BO and counts in `rocket_fence_wait_slow_count()`, because the `rocket` driver retires a job that runs past its watchdog (500 ms on the RK3588, a 125 ms backstop on the RK3576) and signals its fence as if it had completed. A value of 0 or below selects the SoC's. Read once |
 | `ROCKET_BUSY_POLL` | `0` | Microseconds a fenced wait polls the fence before it sleeps, at most one minute. `0` never polls. It applies to whole-BO and ranged waits. It suits small, submit-bound jobs with a small output BO, and the poll occupies a CPU core. `rocket_busy_poll_set_us()` overrides it. Read once |
 | `ROCKET_BATCH_SUBMIT` | per provider: off on the `rocket` driver, on with `rknpu-submit` | `1` self-chains a multi-task submit into one kick with one completion interrupt: a tiled matmul's tiles, `rocket_matmul_fp16_batch` and flash attention's chained heads. `0` forces the per-task path. An integer switch, so `on` selects the per-task path. A kernel without batched-submit support logs a warning and runs the per-task path. Read once. See Batched submit and chaining |

@@ -45,6 +45,7 @@
 #include "rocket_matmul_internal.h"
 #include "rocket_op.h"   /* rocket_op_iova_overflow — one 32-bit IOVA rule */
 #include "rocket_chain.h"        /* contiguous self-chaining regcmd layout (shared) */
+#include "rocket_fanout.h"       /* the output-fence deadline */
 #include "rocket_log.h"     // centralized log channel
 
 /* ############################################################################
@@ -63,16 +64,7 @@ static double now_ms(void) {
  * the kernel's own NPU job watchdog fires long before then and logs to dmesg, so a wait
  * that elapses without a watchdog entry is CPU-side latency, not a wedged device. The
  * >500ms SLOW-job log below surfaces any build-up toward the deadline. */
-static long rocket_wait_ns(void) {
-    static _Atomic long ns = -1;
-    if (ns < 0) {
-        const char *e = getenv("ROCKET_WAIT_MS");
-        long ms = e ? atol(e) : 8000;
-        if (ms < 1) ms = 8000;
-        ns = ms * 1000000L;
-    }
-    return ns;
-}
+static long rocket_wait_ns(void) { return rocket_fanout_wait_ns(); }
 
 /* Cached ROCKET_MM_PROFILE: read ONCE rather than a getenv (a locked environ scan)
  * per matmul / worker call. The knob is process-start config and the profiler arms
@@ -207,8 +199,8 @@ static int kacc_on(void) {
     static _Atomic int v = -1;
     if (v < 0) {
         const char *e = getenv("ROCKET_KACC");
-        if (e) v = (atoi(e) != 0);                 /* explicit: 0 = off, nonzero = on */
-        else   v = (getenv("ROCKET_NO_KACC") == NULL);   /* default ON unless opted out */
+        if (e && *e) v = (atoi(e) != 0);           /* explicit: 0 = off, nonzero = on */
+        else         v = (getenv("ROCKET_NO_KACC") == NULL);   /* default ON unless opted out */
     }
     return v;
 }
@@ -268,7 +260,7 @@ static int kacc_chain_on(void) {
  * per-call, not per-tile). */
 static int asym_on(void) {
     const char *e = getenv("ROCKET_MM_ASYM");
-    return e ? atoi(e) > 0 : 1;   /* default ON */
+    return e && *e ? atoi(e) > 0 : 1;   /* default ON */
 }
 
 /* CBUF operand-reuse policy. ROCKET_REUSE = 0 off / 1 WEIGHT_REUSE / 2 DATA_REUSE
@@ -287,7 +279,7 @@ static int reuse_policy(void) {
     int p = atomic_load_explicit(&cached, memory_order_relaxed);
     if (p == -2) {
         const char *e = getenv("ROCKET_REUSE");
-        if (e) {
+        if (e && *e) {
             p = atoi(e);
             if (p < 0 || p > 2) p = 0;
         } else {
@@ -758,7 +750,7 @@ static int mm_pick_nt(int N, int max_tile, int na)
  * unprogrammed, three passes rotated]. */
 static int stream_on(void) {
     static _Atomic int v = -1;
-    if (v < 0) { const char *e = getenv("ROCKET_MM_STREAM"); v = e ? atoi(e) > 0 : 1; }
+    if (v < 0) { const char *e = getenv("ROCKET_MM_STREAM"); v = e && *e ? atoi(e) > 0 : 1; }
     return v;
 }
 
@@ -773,7 +765,7 @@ static int stream_on_geom(const struct mm_geom *g) {
     static _Atomic int i8 = -1;
     if (!(g->flags & MM_GEOM_STREAM) || !stream_on()) return 0;
     if (g->obytes != 4) return 1;
-    if (i8 < 0) { const char *e = getenv("ROCKET_MM_STREAM_INT8"); i8 = e ? atoi(e) > 0 : 1; }
+    if (i8 < 0) { const char *e = getenv("ROCKET_MM_STREAM_INT8"); i8 = e && *e ? atoi(e) > 0 : 1; }
     return i8;
 }
 
@@ -928,12 +920,13 @@ static int mm_plan_geom(const struct mm_geom *g, int M, int K, int N, int group,
 
     /* Mt/Nt overrides are applied FIRST so Kt is then maximised for the chosen tile. */
     const char *e;
+    const int mt_set = (e = getenv("ROCKET_MM_MT")) && *e, nt_set = (e = getenv("ROCKET_MM_NT")) && *e;
+    const int kt_set = (e = getenv("ROCKET_MM_KT")) && *e;
     if ((e = getenv("ROCKET_MM_MT"))) { int v = atoi(e); if (v >= 4)  { Mt = (v/4)*4;   if (Mt > M) Mt = M; } }
     if ((e = getenv("ROCKET_MM_NT"))) { int v = atoi(e); if (v >= na) { Nt = (v/na)*na; if (Nt > N) Nt = N; } }
 
     int Kt;
-    if (stream_on_geom(g) && !grouped && !getenv("ROCKET_MM_MT") &&
-        !getenv("ROCKET_MM_NT") && !getenv("ROCKET_MM_KT") &&
+    if (stream_on_geom(g) && !grouped && !mt_set && !nt_set && !kt_set &&
         mm_plan_stream(g, M, K, N, budget, MAX_TILE, &Mt, &Kt, &Nt)) {
         /* the streamed plan; see mm_plan_stream */
     } else if (grouped) {
@@ -962,7 +955,7 @@ static int mm_plan_geom(const struct mm_geom *g, int M, int K, int N, int group,
          * still at the cap, N>cap) and only when the symmetric plan actually K-tiles (else a
          * bigger Kt is moot and the extra N-tiles are pure loss). Re-maximises Kt for the
          * halved Nt. The explicit MM_KT override below still wins if set. */
-        if ((g->flags & MM_GEOM_ASYM_NT) && asym_on() && !getenv("ROCKET_MM_NT") &&
+        if ((g->flags & MM_GEOM_ASYM_NT) && asym_on() && !nt_set &&
             Nt == MAX_TILE && N > MAX_TILE && MAX_TILE / 2 >= na && (K + Kt - 1) / Kt > 1) {
             Nt = MAX_TILE / 2;
             Kt = mm_max_kt(g, Mt, Nt, K, budget);

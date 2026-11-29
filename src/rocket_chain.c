@@ -44,7 +44,7 @@ int rkt_chain_enabled(void) {
          * only multi-program shape, the gapped one is the odd choice and costs both the
          * extra ioctls and CBUF reuse. The env var still forces either way. */
         const char *e = getenv("ROCKET_BATCH_SUBMIT");
-        int want = e ? (atoi(e) > 0 ? 1 : 0) : rocket_batched_submit_native();
+        int want = e && *e ? (atoi(e) > 0 ? 1 : 0) : rocket_batched_submit_native();
         /*
          * Asking for chaining is not enough — the kernel has to hold up its half.
          * Chaining is a joint layout contract (we self-chain the regcmds, the

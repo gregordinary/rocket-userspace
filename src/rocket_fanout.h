@@ -41,7 +41,8 @@
 #define ROCKET_FANOUT_BATCH       64
 #define ROCKET_FANOUT_RC_STRIDE   128
 
-/* Output-fence wait deadline in ns, from ROCKET_WAIT_MS (default 8000). Read ONCE
+/* Output-fence wait deadline in ns, from ROCKET_WAIT_MS (default 8000, the value a set-but-
+ * empty or non-positive setting also takes). Read ONCE
  * rather than a getenv (a locked environ scan) per worker call. */
 long rocket_fanout_wait_ns(void);
 

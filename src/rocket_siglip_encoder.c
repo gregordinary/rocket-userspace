@@ -290,7 +290,7 @@ static void h_layernorm(int M, int d, const _Float16 *x, const _Float16 *g,
  * instead set a per-process rocket_affinity_set_base). */
 static int sl_pin = 1;
 static pthread_once_t sl_pin_once = PTHREAD_ONCE_INIT;
-static void sl_pin_init(void) { const char *e = getenv("ROCKET_SIGLIP_PIN"); if (e && atoi(e) == 0) sl_pin = 0; }
+static void sl_pin_init(void) { const char *e = getenv("ROCKET_SIGLIP_PIN"); if (e && *e && atoi(e) == 0) sl_pin = 0; }
 static int sl_pin_enabled(void) { pthread_once(&sl_pin_once, sl_pin_init); return sl_pin; }
 
 typedef struct {

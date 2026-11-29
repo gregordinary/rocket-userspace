@@ -4,6 +4,7 @@
  * rocket_fanout.c — the shared worker-pool / per-shape-scratch machinery. See
  * rocket_fanout.h for what it is and why it is one file rather than four copies.
  */
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -20,8 +21,9 @@ long rocket_fanout_wait_ns(void)
     long v = atomic_load_explicit(&ns, memory_order_relaxed);
     if (v < 0) {
         const char *e = getenv("ROCKET_WAIT_MS");
-        long ms = e ? atol(e) : 8000;
+        long ms = e && *e ? strtol(e, NULL, 10) : 8000;
         if (ms < 1) ms = 8000;
+        if (ms > LONG_MAX / 1000000L) ms = LONG_MAX / 1000000L;   /* the ns count is a long */
         v = ms * 1000000L;
         atomic_store_explicit(&ns, v, memory_order_relaxed);
     }
