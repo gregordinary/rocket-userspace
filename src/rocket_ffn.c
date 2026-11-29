@@ -193,9 +193,10 @@ int rocket_ffn_fp16_fused(int fd, int M, int H, int I,
                                  (const _Float16 *)cube_u.ptr,
                                  (_Float16 *)cube_g.ptr, (int)cn)) != 0) goto fb_free;
 
-    /* hand the product cube to the device (the activation/ew wrote it via the CPU map). */
-    rocket_bo_prep(fd, &cube_g, 1, 0);
-    rocket_bo_fini(fd, &cube_g);
+    /* Hand the product cube to the device: the activation/ew wrote it via the CPU map, inside
+     * the bracket mm_compute_kacc_cube's last wait opened. FINI only: a prep here would
+     * invalidate the lines just written before they were ever flushed. */
+    if (rocket_bo_fini(fd, &cube_g) != 0) { rc = ROCKET_E_DEVICE; goto fb_free; }
 
     /* out = prod·Wd^T — the down matmul reads the product cube DIRECTLY as its input BO
      * (alias in_all, same IOVA, no host touch of the [M,I] intermediate). */
@@ -333,9 +334,8 @@ int rocket_mlp_fp16_fused(int fd, int M, int Din, int Dff, int Dout,
     if ((rc = rocket_activation_fp16(fd, kind, (const _Float16 *)cube.ptr,
                                      (_Float16 *)cube.ptr, (int)cn)) != 0) goto fb_free;
 
-    /* hand the activated cube to the device for fc2 */
-    rocket_bo_prep(fd, &cube, 1, 0);
-    rocket_bo_fini(fd, &cube);
+    /* Hand the activated cube to the device for fc2. FINI only, as in the gated form. */
+    if (rocket_bo_fini(fd, &cube) != 0) { rc = ROCKET_E_DEVICE; goto fb_free; }
 
     /* out = act·W2^T — fc2 reads the cube directly as its input BO */
     mm_pack_weights(fd, &p2, &b2m, W2);
