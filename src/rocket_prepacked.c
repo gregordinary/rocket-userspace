@@ -252,28 +252,26 @@ static rocket_weights *rkw_weights_pack(rocket_ctx *ctx, int M, int K, int N,
         /* resident weight BO for this worker's N-slice: same size/layout as the shared
          * scratch's wt_all (same plan). Its address goes into a 32-bit regcmd field, and a
          * large resident model is what reaches the end of the fd's 4 GB window, so a BO past
-         * it is refused here and the caller streams instead. Prezero it once (mirrors
-         * mm_bos_alloc) so the scatter below -- which runs with the scratch's prezeroed flag
-         * set -- writes only live tile lanes and leaves the padding zero. */
+         * it is refused here and the caller streams instead. */
         if (rocket_bo_alloc32(ctx->fd[t], ww->bos.wt_all.size, &w->wt[t]) != 0) {
             ROCKET_LOGE("rocket_weights_pack: wt BO alloc failed (worker %d, %zuMB)\n",
                     t, ww->bos.wt_all.size >> 20);
             goto fail;
         }
-        if (rocket_bo_prep(ctx->fd[t], &w->wt[t], 1, 0) != 0) {  /* sync failed (logged) */
-            rocket_bo_free(ctx->fd[t], &w->wt[t]); goto fail;    /* fail frees [0,t); free t here */
-        }
-        memset(w->wt[t].ptr, 0, w->wt[t].size);
-        rocket_bo_fini(ctx->fd[t], &w->wt[t]);
 
-        /* scatter B's column-slice into the resident weight: borrow the scratch bos,
-         * point its wt_all at our BO, pack, restore. Serial (pack time), so safe. */
+        /* scatter B's column-slice into the resident weight: borrow the scratch bos, point
+         * its wt_all at our BO, pack, restore. Serial (pack time), so safe. The BO is fresh,
+         * so the scratch's prezeroed flag does not speak for it: clear it, and the pack zeroes
+         * the padding inside its own sync bracket. */
         rocket_bo saved = ww->bos.wt_all;
+        const int prezeroed = ww->bos.prezeroed;
         ww->bos.wt_all = w->wt[t];
+        ww->bos.prezeroed = 0;
         double mb = segs
             ? mm_pack_weights_seg(ctx->fd[t], &ww->pl, &ww->bos, segs, nseg, ww->n0)
             : mm_pack_weights(ctx->fd[t], &ww->pl, &ww->bos, B + (size_t)ww->n0 * K);
         ww->bos.wt_all = saved;
+        ww->bos.prezeroed = prezeroed;
         if (mb < 0) { rocket_bo_free(ctx->fd[t], &w->wt[t]); goto fail; }  /* sync failed (logged) */
     }
     return w;

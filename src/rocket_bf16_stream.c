@@ -106,7 +106,11 @@ static int bfs_bos_alloc(int fd, const bfs_plan *pl, bfs_bos *b)
     size_t in_sz  = (size_t)pl->nMt * pl->nKt * pl->in_slot * sizeof(uint16_t) + BFS_CBUF_BANK;
     size_t wt_sz  = (size_t)pl->nNt * pl->nKt * pl->wt_slot * sizeof(uint16_t) + BFS_CBUF_BANK;
     size_t rc_sz  = (size_t)BFS_BATCH * BFS_RC_STRIDE * sizeof(uint64_t);
-    size_t out_sz = (size_t)BFS_BATCH * pl->out_slot * sizeof(float) + BFS_CBUF_BANK;
+    /* A job batches at most BFS_BATCH tiles and never more than the plan has, and PREP/FINI
+     * walk a BO's whole allocation, so the output holds the slots a batch can use. */
+    size_t tiles  = (size_t)pl->nMt * pl->nNt * pl->nKt;
+    size_t slots  = tiles < BFS_BATCH ? tiles : BFS_BATCH;
+    size_t out_sz = slots * pl->out_slot * sizeof(float) + BFS_CBUF_BANK;
 
     int ret = 0;
     ret |= rocket_bo_alloc(fd, 4096,   &b->guard);
@@ -200,8 +204,9 @@ static int bfs_pack_B(int fd, const bfs_plan *pl, bfs_bos *b, const float *Bslic
 }
 
 /* Batched tile compute over already-packed in_all/wt_all: host double K-accum into
- * acc, then narrow to fp32 Csub[M,N] row-major. Mirrors rocket_matmul_bf16's loop. */
-static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *Csub)
+ * acc, then narrow to fp32 in the caller's C, whose rows are `ldc` apart. Mirrors
+ * rocket_matmul_bf16's loop. */
+static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *C, size_t ldc)
 {
     int M = pl->M, N = pl->N;
     /* DOUBLE, not the fp32 the fp16 path K-accumulates in, and deliberately: bf16 has
@@ -275,7 +280,11 @@ static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *Csub)
             }
         }
     }
-    for (size_t i = 0; i < (size_t)M * N; i++) Csub[i] = (float)b->acc[i];
+    for (int m = 0; m < M; m++) {
+        const double *restrict a = b->acc + (size_t)m * N;
+        float *restrict c = C + (size_t)m * ldc;
+        for (int n = 0; n < N; n++) c[n] = (float)a[n];
+    }
     return 0;
 }
 
@@ -469,24 +478,16 @@ static void *bfs_run_worker(void *a)
      * worker always reads 0 and two in-process pools would collide on the same A76s. */
     rocket_pin_worker_based(t->idx, t->core_base);
     bfs_worker *ww = t->ww;
-    int nsub = ww->nsub;
-
-    float *Csub = malloc((size_t)t->M * nsub * sizeof(float));
-    if (!Csub) { t->ret = -1; return NULL; }
 
     if (bfs_pack_B(t->fd, &ww->pl, &ww->bos, t->B + (size_t)ww->n0 * ww->pl.K) < 0) {
-        t->ret = -1; free(Csub); return NULL;
+        t->ret = -1; return NULL;
     }
     int prc = t->packed ? bfs_load_A(t->fd, &ww->pl, &ww->bos, t->packed)
                         : bfs_pack_A(t->fd, &ww->pl, &ww->bos, t->A);
-    if (prc < 0) { t->ret = -1; free(Csub); return NULL; }
+    if (prc < 0) { t->ret = -1; return NULL; }
 
-    t->ret = bfs_compute(t->fd, &ww->pl, &ww->bos, Csub);
-    if (t->ret == 0)
-        for (int m = 0; m < t->M; m++)
-            memcpy(t->C + (size_t)m * t->N + ww->n0,
-                   Csub + (size_t)m * nsub, (size_t)nsub * sizeof(float));
-    free(Csub);
+    /* Straight into this worker's columns of C: the accumulator is already the staging copy. */
+    t->ret = bfs_compute(t->fd, &ww->pl, &ww->bos, t->C + ww->n0, (size_t)t->N);
     return NULL;
 }
 
@@ -501,7 +502,7 @@ int rocket_matmul_bf16_stream(rocket_bf16_stream *s, int M, int K, int N,
      * tiling (Mt/Kt/nMt/nKt): scatter A once, hand workers the buffer to memcpy.
      * ROCKET_NO_SHARED_PACK=1 forces per-worker packing. */
     const bfs_plan *p0 = &sc->w[0].pl;
-    int shared = (getenv("ROCKET_NO_SHARED_PACK") == NULL);
+    int shared = rocket_fanout_shared_pack();
     for (int t = 1; shared && t < sc->nt; t++) {
         const bfs_plan *pt = &sc->w[t].pl;
         if (pt->Mt != p0->Mt || pt->Kt != p0->Kt ||

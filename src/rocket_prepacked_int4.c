@@ -192,6 +192,11 @@ static int rk4_worker_alloc(int fd, rk4_worker *w, int M, int tileM, int K, int 
         rocket_bo *const chk[] = { &w->in_all, &w->out_all, &w->regcmd };
         if (rocket_op_iova_overflow("rk4_worker_alloc", chk, 3)) goto fail;
     }
+    /* Zero the input once. The tiling is fixed for this scratch's life, so every call's scatter
+     * writes the same lanes and no other: padding zeroed here stays zero. */
+    if (rocket_bo_prep(fd, &w->in_all, 1, 0) != 0) goto fail;
+    memset(w->in_all.ptr, 0, w->in_all.size);
+    if (rocket_bo_fini(fd, &w->in_all) != 0) goto fail;
     w->tasks  = malloc(I4_BATCH * sizeof(*w->tasks));
     w->submit_dt = malloc(rocket_submit_scratch_size(I4_BATCH));  /* reused every submit; no per-job calloc */
     if (group > 0) { w->facc = malloc((size_t)M * nsub * sizeof(float));   w->bki = malloc(I4_BATCH * sizeof(int)); }
@@ -404,7 +409,6 @@ static void *rk4_thread(void *a) {
 
     /* pack A[M,K] -> (K/32,M,32) int4 nibble feature cube */
     if (rocket_bo_prep(fd, &w->in_all, 1, 0) != 0) { t->ret = -1; return NULL; }  /* sync failed (logged) */
-    memset(w->in_all.ptr, 0, w->in_all.size);
     for (int mi = 0; mi < nMt; mi++) {
         int m0 = mi * Mt, Mtile = (M - m0 < Mt) ? (M - m0) : Mt;
         for (int ki = 0; ki < nKt; ki++) {
@@ -559,7 +563,6 @@ static void *rk4_thread_gw(void *a) {
 
     /* pack A[M,K] -> (group/32,M,32) int4 nibble feature cube (Kt=group tiling) */
     if (rocket_bo_prep(fd, &w->in_all, 1, 0) != 0) { t->ret = -1; return NULL; }  /* sync failed (logged) */
-    memset(w->in_all.ptr, 0, w->in_all.size);
     for (int mi = 0; mi < nMt; mi++) {
         int m0 = mi * Mt, Mtile = (M - m0 < Mt) ? (M - m0) : Mt;
         for (int ki = 0; ki < nKt; ki++) {

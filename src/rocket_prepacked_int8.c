@@ -264,6 +264,11 @@ static int rki_worker_alloc(int fd, rki_worker *w, int M, int tileM, int K, int 
         rocket_bo *const chk[] = { &w->in_all, &w->out_all, &w->regcmd };
         if (rocket_op_iova_overflow("rki_worker_alloc", chk, 3)) goto fail;
     }
+    /* Zero the input once. The tiling is fixed for this scratch's life, so every call's scatter
+     * writes the same lanes and no other: padding zeroed here stays zero. */
+    if (rocket_bo_prep(fd, &w->in_all, 1, 0) != 0) goto fail;
+    memset(w->in_all.ptr, 0, w->in_all.size);
+    if (rocket_bo_fini(fd, &w->in_all) != 0) goto fail;
 
     w->tasks  = malloc(I8_BATCH * sizeof(*w->tasks));
     w->submit_dt = malloc(rocket_submit_scratch_size(I8_BATCH));  /* reused every submit; no per-job calloc */
@@ -633,7 +638,6 @@ static void *rki_thread(void *a)
      * scratch (cheap int8 scatter; the shared-A optimization is a later lever). */
     if (prof) t0 = rki_now_ms();
     if (rocket_bo_prep(fd, &w->in_all, 1, 0) != 0) { t->ret = -1; return NULL; }  /* sync failed (logged) */
-    memset(w->in_all.ptr, 0, w->in_all.size);
     for (int mi = 0; mi < nMt; mi++) {
         int m0 = mi * Mt, Mtile = (M - m0 < Mt) ? (M - m0) : Mt;
         for (int ki = 0; ki < nKt; ki++) {
