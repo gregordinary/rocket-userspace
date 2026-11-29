@@ -769,7 +769,7 @@ A path that declines is a failure, not a skip. A test built to assert a refusal 
 stage refuses, and passes only when that stage does. Off-device the NPU tests skip, and the
 host-only ones (`bytes_moved_rocket`, `chain_layout_rocket`, `chain_verify_gate`,
 `matmul_plan_gate`, `matmul_plan_gate_rk3576`, `cube_transpose_gate`, `regcmd_rk3576_gate`,
-`pool_rk3576_bracket_gate`, `pool_stock_kernel_gate`, `arg_guard_gate`,
+`pool_rk3576_bracket_gate`, `pool_stock_kernel_gate`, `sync_fault_gate`, `arg_guard_gate`,
 `prep_poll_gate`) still run and must pass. A skip is visible in the summary, so a
 board run that skips a device test has not checked it.
 
@@ -857,6 +857,7 @@ the output.
 | `elu_rocket` | DPU-LUT **ELU/SELU** (symmetric shifted table + host x~0 repair) vs the math, alpha 0.5-2.0 + the SELU constants |
 | `matmul_plan_gate` | host-only, no NPU: the RK3588 tiling policy's invariants over every shape and `ROCKET_MM_*` override. `matmul_plan_gate rk3576` (registered as `matmul_plan_gate_rk3576`) holds `rocket_matmul_plan_int8_rk3576` to its limits instead: the job count is exactly `ceil(N/Nt)*ceil(M/Mt)`, a prime M plans in bounded time, a plan past `INT_MAX` jobs returns `ROCKET_E_TILING`, a dimension past 2^24 or a plane taller than 65535 returns `ROCKET_E_SHAPE` |
 | `pool_rk3576_bracket_gate` | host-only, no NPU: the RK3576 pooling entry against a host-memory provider defined in the test, which replaces the whole submit seam and faults a CPU access to a BO outside `PREP_BO`/`FINI_BO`. Seven paths, each held to an exact PREP/FINI count on the output and scored against `rocket_pool_ref_int8_rk3576()` ([`pool_rk3576_bracket_gate`](#pool_rk3576_bracket_gate)) |
+| `sync_fault_gate` | host-only, no NPU: one cache sync, allocation or submit fails at a time under each matmul form, the fused FFN, and the conv, pool and reduce entries, on a host-memory device that reads only what was flushed to it. Under every fault a call returns an error or the fault-free output, no BO leaks, and no job names a BO past 4 GB. A `rocket_bo_prep` that discards a CPU write fails the test. Eight environment configurations, one process each. `sync_fault_gate dump` prints each call's output hash, so two builds can be compared |
 | `arg_guard_gate` | host-only, no NPU: NULL operands and dimensions out of range, a weight of the wrong kind, the int4 Kt cap at M 1, the extent helpers, the emitter's field bounds and requant scales, the model-blob loaders, the scratch arena, the variables that read as unset when empty, and the RK3576 divisor-lag check with the allocator failing. One child process a check |
 | `prep_poll_gate` | host-only, no NPU: the builtin provider's two wait forms against scripted `ioctl` answers. A signal is retried in the blocking wait and in the `ROCKET_BUSY_POLL` spin, each probe is the caller's own form, and a real failure is returned |
 | `pool_stock_kernel_gate` | host-only, no NPU: the pooling entries against a mock provider whose `rocket_ppu_done_supported()` answers 0, as a driver without the PPU completion does. Every pool entry refuses and the three global pools return the host reference, with no BO allocated and no submit. A control with the answer at 1 reaches the allocator |

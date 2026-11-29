@@ -457,6 +457,7 @@ if(ROCKETNPU_BUILD_TESTS)
             pool_stock_kernel_gate # host-only GATE: no pool reaches a driver without the PPU completion (mock provider, no HW)
             prepacked_cost_gate    # host-only GATE: resident scratch grows with the call's rows, the pack scatters once (mock provider, no HW)
             iface_minor_trust_gate # host-only GATE: a private interface minor counts only with its patch series (no HW)
+            sync_fault_gate        # host-only GATE: a call that returns 0 returned the right answer, whatever sync or allocation failed under it (mock provider, no HW)
             arg_guard_gate         # host-only GATE: the library refuses arguments it cannot serve, and an empty variable reads as unset (mock provider, no HW)
             prep_poll_gate         # host-only GATE: the builtin provider's waits survive a signal and spin in their own form (no HW)
             rk3576_first_light     # RK3576 board: does the RK3576 emitter make the NPU compute?
@@ -608,7 +609,7 @@ if(ROCKETNPU_BUILD_TESTS)
               rk3576_conv_width_probe cube_transpose_gate cube_index_gate rk3576_stallk_map
               conv_dw_int8_perc_runtime conv2d_int8_q_perc_rocket conv_model_bench
               open_guard_race_rocket matmul_batch_rocket iface_minor_trust_gate
-              prepacked_cost_gate arg_guard_gate)
+              prepacked_cost_gate sync_fault_gate arg_guard_gate)
         if(TARGET ${t})
             target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         endif()
@@ -791,6 +792,12 @@ if(ROCKETNPU_BUILD_TESTS)
     # A private interface minor counts only where the series' rocket_batch_submit parameter
     # exists, against sysfs trees the test builds in a temporary directory.
     rocket_host_test(iface_minor_trust_gate)
+
+    # Every matmul form, the cube-resident FFN, the conv, pool and reduce entries, with one
+    # cache sync, allocation or submit failing at a time under each, against a device that
+    # reads only what was flushed to it. A healthy kernel fails none, so no device gate sees
+    # it. Each configuration forks and sets its own ROCKET_CHIP.
+    rocket_host_test(sync_fault_gate)
 
     # The arguments and variables the library refuses or ignores, one child process a check.
     # Forces ROCKET_CHIP=rk3588.

@@ -182,7 +182,7 @@ int rocket_global_avgpool_fp16(int fd, int C, int H, int W,
     }
 
     /* scatter input feature [C][H][W] -> NC1HWC2 cube in A */
-    rocket_bo_prep(fd, &A, 1, 0);
+    if ((ret = rocket_bo_prep(fd, &A, 1, 0)) != 0) goto out;
     memset(A.ptr, 0, A.size);
     {
         _Float16 *dst = A.ptr;
@@ -192,7 +192,7 @@ int rocket_global_avgpool_fp16(int fd, int C, int H, int W,
                     dst[feature_index(C, H, W, 8, c + 1, h + 1, w + 1)] =
                         in[((size_t)c * H + h) * W + w];
     }
-    rocket_bo_fini(fd, &A);
+    if ((ret = rocket_bo_fini(fd, &A)) != 0) goto out;
 
     /* telescoping average-pool passes, ping-ponging A <-> B (device-resident) */
     int ch = H, cw = W;
@@ -227,9 +227,9 @@ int rocket_global_avgpool_fp16(int fd, int C, int H, int W,
             ROCKET_LOGE("rocket_global_avgpool: regcmd overflow (task_count %u)\n", p.task_count);
             ret = -1; goto out;
         }
-        rocket_bo_prep(fd, &rc_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, &rc_bo, 1, 0)) != 0) goto out;
         memcpy(rc_bo.ptr, regs, (size_t)p.task_count * sizeof(uint64_t));
-        rocket_bo_fini(fd, &rc_bo);
+        if ((ret = rocket_bo_fini(fd, &rc_bo)) != 0) goto out;
 
         rocket_task_desc task = { .regcmd = (uint32_t)rc_bo.dma_address,
                                   .regcmd_count = p.task_count };
@@ -346,7 +346,7 @@ static int run_global_extrema_pool(int fd, int C, int H, int W, int method,
     }
 
     /* scatter input feature [C][H][W] -> NC1HWC2 cube in A */
-    rocket_bo_prep(fd, &A, 1, 0);
+    if ((ret = rocket_bo_prep(fd, &A, 1, 0)) != 0) goto out;
     memset(A.ptr, 0, A.size);
     {
         _Float16 *dst = A.ptr;
@@ -356,7 +356,7 @@ static int run_global_extrema_pool(int fd, int C, int H, int W, int method,
                     dst[feature_index(C, H, W, 8, c + 1, h + 1, w + 1)] =
                         in[((size_t)c * H + h) * W + w];
     }
-    rocket_bo_fini(fd, &A);
+    if ((ret = rocket_bo_fini(fd, &A)) != 0) goto out;
 
     int ch = H, cw = W;
     rocket_bo *final_bo = &A;
@@ -387,9 +387,9 @@ static int run_global_extrema_pool(int fd, int C, int H, int W, int method,
             ROCKET_LOGE("rocket_global_extrema_pool: regcmd overflow (task_count %u)\n", p.task_count);
             ret = -1; goto out;
         }
-        rocket_bo_prep(fd, &rc_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, &rc_bo, 1, 0)) != 0) goto out;
         memcpy(rc_bo.ptr, regs, (size_t)p.task_count * sizeof(uint64_t));
-        rocket_bo_fini(fd, &rc_bo);
+        if ((ret = rocket_bo_fini(fd, &rc_bo)) != 0) goto out;
 
         rocket_task_desc task = { .regcmd = (uint32_t)rc_bo.dma_address,
                                   .regcmd_count = p.task_count };

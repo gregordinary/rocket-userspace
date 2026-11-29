@@ -667,17 +667,17 @@ static int conv2d_one_job(int fd, rocket_conv_ctx *ctx,
     double cpa[CP_N] = {0}, cpt = cp ? cprof_now() : 0.0;
 
     /* scatter input feature -> NC1HWC2 cube (C2=8) */
-    rocket_bo_prep(fd, in_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, in_bo, 1, 0)) != 0) goto out;
     /* feature_index()'s layout, (ic/8, h, w, ic%8) over IHj rows, eight channels a pass:
      * one call per element was ~80% of a depthwise call [HW, RK1,
      * tests/conv_pack_cost_probe.c]. Rows >= IH are 0. */
     conv_pack_planes(in_bo->ptr, in_bo->size, in, IC, IH, IW, IHj, 8, 2);
-    rocket_bo_fini(fd, in_bo);
+    if ((ret = rocket_bo_fini(fd, in_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_IN, cpt);
 
     /* scatter weights -> the conv weight cube. direct: oc1/ic1/kh/kw/oc2/ic2 from
      * W[OC][IC][KH][KW]. depthwise: ic1/kh/kw/ic2 (group G) from W[OC][1][KH][KW]. */
-    rocket_bo_prep(fd, wt_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, wt_bo, 1, 0)) != 0) goto out;
     memset(wt_bo->ptr, 0, wt_bo->size);
     {
         _Float16 *dst = wt_bo->ptr;
@@ -694,7 +694,7 @@ static int conv2d_one_job(int fd, rocket_conv_ctx *ctx,
             ROCKET_CONV_WT_SCATTER(_Float16, 16, dst, W, OC, IC, KH, KW);
         }
     }
-    rocket_bo_fini(fd, wt_bo);
+    if ((ret = rocket_bo_fini(fd, wt_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_WT, cpt);
 
     /* generate the conv regcmd */
@@ -720,15 +720,15 @@ static int conv2d_one_job(int fd, rocket_conv_ctx *ctx,
                 p.task_count, sizeof(regs)/sizeof(regs[0]));
         ret = -1; goto out;
     }
-    rocket_bo_prep(fd, rc_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, rc_bo, 1, 0)) != 0) goto out;
     memcpy(rc_bo->ptr, regs, (size_t)p.task_count * sizeof(uint64_t));
-    rocket_bo_fini(fd, rc_bo);
+    if ((ret = rocket_bo_fini(fd, rc_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_GEN, cpt);
 
     /* zero + hand the output BO to the device */
-    rocket_bo_prep(fd, out_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, out_bo, 1, 0)) != 0) goto out;
     memset(out_bo->ptr, 0, out_bo->size);
-    rocket_bo_fini(fd, out_bo);
+    if ((ret = rocket_bo_fini(fd, out_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_OUTZ, cpt);
 
     {
@@ -1501,23 +1501,23 @@ static int conv2d_int8_one_job(int fd, rocket_conv_ctx *ctx,
 
     /* scatter input feature -> NC1HWC2 cube (int8, C2=16): feature_index()'s layout,
      * (ic/16, h, w, ic%16) over IHj rows, sixteen channels a pass. Rows >= IH are 0. */
-    rocket_bo_prep(fd, in_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, in_bo, 1, 0)) != 0) goto out;
     conv_pack_planes(in_bo->ptr, in_bo->size, in, IC, IH, IW, IHj, 16, 1);
-    rocket_bo_fini(fd, in_bo);
+    if ((ret = rocket_bo_fini(fd, in_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_IN, cpt);
 
     /* scatter weights -> int8 conv weight cube (oc-group 32 / ic-group 32) */
-    rocket_bo_prep(fd, wt_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, wt_bo, 1, 0)) != 0) goto out;
     memset(wt_bo->ptr, 0, wt_bo->size);
     {
         int8_t *dst = wt_bo->ptr;
         ROCKET_CONV_WT_SCATTER(int8_t, 32, dst, W, OC, IC, KH, KW);
     }
-    rocket_bo_fini(fd, wt_bo);
+    if ((ret = rocket_bo_fini(fd, wt_bo)) != 0) goto out;
     if (q) {                                   /* the folded per-OC bias, read by BRDMA */
-        rocket_bo_prep(fd, bs_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, bs_bo, 1, 0)) != 0) goto out;
         i8q_coeff_fill(bs_bo->ptr, q, q->A, q->C, OC);
-        rocket_bo_fini(fd, bs_bo);
+        if ((ret = rocket_bo_fini(fd, bs_bo)) != 0) goto out;
     }
     CP_MARK(cp, cpa, CP_WT, cpt);
 
@@ -1553,15 +1553,15 @@ static int conv2d_int8_one_job(int fd, rocket_conv_ctx *ctx,
                     p.task_count, sizeof(regs)/sizeof(regs[0]));
             ret = -1; goto out;
         }
-        rocket_bo_prep(fd, rc_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, rc_bo, 1, 0)) != 0) goto out;
         memcpy(rc_bo->ptr, regs, (size_t)p.task_count * sizeof(uint64_t));
-        rocket_bo_fini(fd, rc_bo);
+        if ((ret = rocket_bo_fini(fd, rc_bo)) != 0) goto out;
         CP_MARK(cp, cpa, CP_GEN, cpt);
 
         /* zero + hand the output BO to the device */
-        rocket_bo_prep(fd, out_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, out_bo, 1, 0)) != 0) goto out;
         memset(out_bo->ptr, 0, out_bo->size);
-        rocket_bo_fini(fd, out_bo);
+        if ((ret = rocket_bo_fini(fd, out_bo)) != 0) goto out;
         CP_MARK(cp, cpa, CP_OUTZ, cpt);
 
         rocket_task_desc task = { .regcmd = (uint32_t)rc_bo->dma_address,
@@ -1764,7 +1764,7 @@ static int conv2d_int8_batch_tiles(int fd, rocket_conv_ctx *ctx,
 
     /* input cubes: materialize each tile's halo/pad sub-input, scatter to its NC1HWC2 slot.
      * Each slot is written whole, its slack included, so the BO is not zeroed first. */
-    rocket_bo_prep(fd, in_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, in_bo, 1, 0)) != 0) goto out;
     for (int k = 0; k < tn; k++) {
         const i8tile *tl = &tiles[t0 + k];
         int ih_sub = (tl->rh - 1) * sy + (KH - 1) * dy + 1;
@@ -1785,11 +1785,11 @@ static int conv2d_int8_batch_tiles(int fd, rocket_conv_ctx *ctx,
         conv_pack_planes((int8_t *)in_bo->ptr + off_in[k], slot, sub_in, IC, ih_sub, iw_sub,
                          IHj, 16, 1);
     }
-    rocket_bo_fini(fd, in_bo);
+    if ((ret = rocket_bo_fini(fd, in_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_IN, cpt);
 
     /* weight cubes: each tile's OC-slice */
-    rocket_bo_prep(fd, wt_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, wt_bo, 1, 0)) != 0) goto out;
     memset(wt_bo->ptr, 0, wt_bo->size);
     for (int k = 0; k < tn; k++) {
         const i8tile *tl = &tiles[t0 + k];
@@ -1797,21 +1797,21 @@ static int conv2d_int8_batch_tiles(int fd, rocket_conv_ctx *ctx,
         int8_t *dst = (int8_t *)wt_bo->ptr + off_wt[k];
         ROCKET_CONV_WT_SCATTER(int8_t, 32, dst, Wslice, tl->OCn, IC, KH, KW);
     }
-    rocket_bo_fini(fd, wt_bo);
+    if ((ret = rocket_bo_fini(fd, wt_bo)) != 0) goto out;
     if (q) {                                   /* each tile's slice of the folded bias */
-        rocket_bo_prep(fd, bs_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, bs_bo, 1, 0)) != 0) goto out;
         for (int k = 0; k < tn; k++) {
             const i8tile *tl = &tiles[t0 + k];
             const i8q_t *tq = tl->q ? tl->q : q;
             i8q_coeff_fill((uint8_t *)bs_bo->ptr + off_bs[k], tq, tq->A + tl->oc0,
                            tq->C ? tq->C + tl->oc0 : NULL, tl->OCn);
         }
-        rocket_bo_fini(fd, bs_bo);
+        if ((ret = rocket_bo_fini(fd, bs_bo)) != 0) goto out;
     }
     CP_MARK(cp, cpa, CP_WT, cpt);
 
     /* regcmds: a complete gen_conv2d_int8 per tile in its gapped slot */
-    rocket_bo_prep(fd, rc_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, rc_bo, 1, 0)) != 0) goto out;
     for (int k = 0; k < tn; k++) {
         const i8tile *tl = &tiles[t0 + k];
         int ih_sub = (tl->rh - 1) * sy + (KH - 1) * dy + 1;
@@ -1847,12 +1847,12 @@ static int conv2d_int8_batch_tiles(int fd, rocket_conv_ctx *ctx,
             ret = -1; goto out;
         }
     }
-    rocket_bo_fini(fd, rc_bo);
+    if ((ret = rocket_bo_fini(fd, rc_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_GEN, cpt);
 
-    rocket_bo_prep(fd, out_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, out_bo, 1, 0)) != 0) goto out;
     memset(out_bo->ptr, 0, out_bo->size);
-    rocket_bo_fini(fd, out_bo);
+    if ((ret = rocket_bo_fini(fd, out_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_OUTZ, cpt);
 
     {
@@ -2527,15 +2527,15 @@ static int conv2d_dw_int8_one_job(int fd, rocket_conv_ctx *ctx,
      * layout is feature_index()'s, (c/16, h, w, c%16) over IHj rows, with the index hoisted:
      * a per-element call was 83% of this entry's time at MobileDet's shapes [HW, RK1,
      * tests/dw_int8_cost_probe.c]. Rows >= IH stay 0. */
-    rocket_bo_prep(fd, in_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, in_bo, 1, 0)) != 0) goto out;
     if (in_chan) conv_pack_planes_idx(in_bo->ptr, in_bo->size, in, in_chan, C, IH, IW, IHj);
     else         conv_pack_planes(in_bo->ptr, in_bo->size, in, C, IH, IW, IHj, 16, 1);
-    rocket_bo_fini(fd, in_bo);
+    if ((ret = rocket_bo_fini(fd, in_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_IN, cpt);
 
     /* DW weight cube (group G): the raw int8 values, in conv_dw_weight_index_int8()'s layout,
      * (c/G, kh, kw, c%G). */
-    rocket_bo_prep(fd, wt_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, wt_bo, 1, 0)) != 0) goto out;
     memset(wt_bo->ptr, 0, wt_bo->size);
     {
         int8_t *dst = wt_bo->ptr;
@@ -2546,12 +2546,12 @@ static int conv2d_dw_int8_one_job(int fd, rocket_conv_ctx *ctx,
             for (size_t t = 0; t < taps; t++) d[t * G] = src[t];
         }
     }
-    rocket_bo_fini(fd, wt_bo);
+    if ((ret = rocket_bo_fini(fd, wt_bo)) != 0) goto out;
 
     /* per-OC int32 bias cube: bias_q - in_zp * Σ_kernel(w - w_zp). The CNA pads with in_zp,
      * so a padded tap adds in_zp * w and the fold takes it back out: it contributes 0, as
      * TFLite's padding does. */
-    rocket_bo_prep(fd, bs_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, bs_bo, 1, 0)) != 0) goto out;
     memset(bs_bo->ptr, 0, bs_bo->size);
     {
         int32_t *dst = bs_bo->ptr;
@@ -2572,7 +2572,7 @@ static int conv2d_dw_int8_one_job(int fd, rocket_conv_ctx *ctx,
             }
         }
     }
-    rocket_bo_fini(fd, bs_bo);
+    if ((ret = rocket_bo_fini(fd, bs_bo)) != 0) goto out;
     CP_MARK(cp, cpa, CP_WT, cpt);   /* the weight and the bias cube */
 
     {
@@ -2606,14 +2606,14 @@ static int conv2d_dw_int8_one_job(int fd, rocket_conv_ctx *ctx,
                     p.task_count, sizeof(regs)/sizeof(regs[0]));
             ret = -1; goto out;
         }
-        rocket_bo_prep(fd, rc_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, rc_bo, 1, 0)) != 0) goto out;
         memcpy(rc_bo->ptr, regs, (size_t)p.task_count * sizeof(uint64_t));
-        rocket_bo_fini(fd, rc_bo);
+        if ((ret = rocket_bo_fini(fd, rc_bo)) != 0) goto out;
         CP_MARK(cp, cpa, CP_GEN, cpt);
 
-        rocket_bo_prep(fd, out_bo, 1, 0);
+        if ((ret = rocket_bo_prep(fd, out_bo, 1, 0)) != 0) goto out;
         memset(out_bo->ptr, 0, out_bo->size);
-        rocket_bo_fini(fd, out_bo);
+        if ((ret = rocket_bo_fini(fd, out_bo)) != 0) goto out;
         CP_MARK(cp, cpa, CP_OUTZ, cpt);
 
         rocket_task_desc task = { .regcmd = (uint32_t)rc_bo->dma_address,

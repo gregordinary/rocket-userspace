@@ -395,7 +395,7 @@ int rocket_pool_fp16(int fd, const rocket_pool_desc *d, const _Float16 *in, _Flo
     }
 
     /* scatter each band's input columns -> its own NC1HWC2 cube (C2=8) */
-    rocket_bo_prep(fd, &in_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, &in_bo, 1, 0)) != 0) goto out;
     for (unsigned s = 0; s < nb; s++) {
         const band_t *b = &bd[s];
         /* feature_index()'s layout, (c/8, h, w, c%8), eight channels a pass. A band as wide as
@@ -417,10 +417,10 @@ int rocket_pool_fp16(int fd, const rocket_pool_desc *d, const _Float16 *in, _Flo
     }
     /* The bands cover the BO's front whole; what is left is its slack. */
     memset((_Float16 *)in_bo.ptr + in_elems, 0, in_bo.size - in_elems * sizeof(_Float16));
-    rocket_bo_fini(fd, &in_bo);
+    if ((ret = rocket_bo_fini(fd, &in_bo)) != 0) goto out;
 
     /* one program per band, each in its own 16-byte-aligned slot of the regcmd BO */
-    rocket_bo_prep(fd, &rc_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, &rc_bo, 1, 0)) != 0) goto out;
     memset(rc_bo.ptr, 0, rc_bo.size);
     for (unsigned s = 0; s < nb; s++) {
         const band_t *b = &bd[s];
@@ -454,13 +454,13 @@ int rocket_pool_fp16(int fd, const rocket_pool_desc *d, const _Float16 *in, _Flo
                                      (size_t)s * POOL_TASK_SLOT * sizeof(uint64_t));
         tasks[s].regcmd_count = p.task_count;
     }
-    rocket_bo_fini(fd, &rc_bo);
+    if ((ret = rocket_bo_fini(fd, &rc_bo)) != 0) goto out;
 
     /* Prezero the output: a partial channel group's dead lanes are read back with the
      * live ones, and the de-scatter below indexes past them. */
-    rocket_bo_prep(fd, &out_bo, 1, 0);
+    if ((ret = rocket_bo_prep(fd, &out_bo, 1, 0)) != 0) goto out;
     memset(out_bo.ptr, 0, out_bo.size);
-    rocket_bo_fini(fd, &out_bo);
+    if ((ret = rocket_bo_fini(fd, &out_bo)) != 0) goto out;
 
     {
         uint32_t in_h[]  = { in_bo.handle, rc_bo.handle };

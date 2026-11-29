@@ -315,7 +315,9 @@ static int rk4_scatter_weights(rocket_i4_ctx *ctx, rk4_scratch *sc, rocket_i4_we
                 i4_wt_scatter(slot, Bslice, (size_t)K, n0, k0, Ntile, Ktile);
             }
         }
-        rocket_bo_fini(ctx->fd[t], &w->wt[t]);
+        if (rocket_bo_fini(ctx->fd[t], &w->wt[t]) != 0) {
+            rocket_bo_free(ctx->fd[t], &w->wt[t]); goto fail;
+        }
     }
     return 0;
 fail:

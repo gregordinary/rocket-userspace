@@ -927,9 +927,9 @@ int rocket_bo_fini(int fd, rocket_bo *bo)
     struct drm_rocket_fini_bo fini = { .handle = bo->handle };
     if (ioctl(fd, DRM_IOCTL_ROCKET_FINI_BO, &fini) < 0) {
         int e = errno;                       /* capture before any clobber */
-        /* FINI_BO syncs the BO back for the NPU and should always succeed; callers
-         * universally ignore its return, so a failure here must not be silent (the
-         * NPU would then read un-synced host writes). */
+        /* FINI_BO syncs the BO back for the NPU and should always succeed. The paths that
+         * submit next refuse on it; a caller closing a read-back may ignore it, so it is
+         * logged here either way. */
         ROCKET_LOGE("rocket_bo_fini FINI_BO handle=%u: %s\n", bo->handle, strerror(e));
         return -e;
     }

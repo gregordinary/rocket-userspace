@@ -17,6 +17,13 @@
 
 #include "rocket_npu.h"
 
+/* A cache sync whose failure must stop the call: a job would otherwise run on memory that was
+ * never flushed, or the host read an output it never invalidated. Sets the caller's status and
+ * takes its `done` exit. The fini that closes a bracket the CPU only read through is not one
+ * of these: nothing it would flush is dirty. */
+#define R76_SYNC(rc_, call_) \
+    do { if ((call_) != 0) { (rc_) = ROCKET_E_DEVICE; goto done; } } while (0)
+
 /* The idle a poisoned submit needs before the next one will write.
  *
  * A job from the older int32 writers (the narrow and wide ones, behind

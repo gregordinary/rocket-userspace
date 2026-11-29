@@ -402,7 +402,10 @@ static int rki_scatter_one(const char *who, int fd, const rki_worker *ww, rocket
             }
         }
     }
-    rocket_bo_fini(fd, wt);
+    if (rocket_bo_fini(fd, wt) != 0) {         /* unflushed weights must not be used */
+        rocket_bo_free(fd, wt);
+        return -1;
+    }
     return 0;
 }
 

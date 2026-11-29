@@ -1210,10 +1210,10 @@ int mm_bos_alloc(int fd, const mm_plan *pl, mm_bos *b)
      * overwritten per batch — neither needs zeroing. */
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) { mm_bos_free(fd, b); return -1; }
     memset(b->in_all.ptr, 0, b->in_all.size);
-    rocket_bo_fini(fd, &b->in_all);
+    if (rocket_bo_fini(fd, &b->in_all) != 0) { mm_bos_free(fd, b); return -1; }
     if (rocket_bo_prep(fd, &b->wt_all, 1, 0) != 0) { mm_bos_free(fd, b); return -1; }
     memset(b->wt_all.ptr, 0, b->wt_all.size);
-    rocket_bo_fini(fd, &b->wt_all);
+    if (rocket_bo_fini(fd, &b->wt_all) != 0) { mm_bos_free(fd, b); return -1; }
     b->prezeroed = 1;
 
     /* Allocate the resident per-job compute scratch ONCE (BATCH-sized, fixed;
@@ -1299,7 +1299,7 @@ double mm_pack_weights(int fd, const mm_plan *pl, mm_bos *b, const _Float16 *B)
             wt_scatter_tile(slot, B, pl->K, n0, k0, Ntile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &b->wt_all);
+    if (rocket_bo_fini(fd, &b->wt_all) != 0) return -1.0;
     return now_ms() - ts;
 }
 
@@ -1334,7 +1334,7 @@ double mm_pack_weights_seg(int fd, const mm_plan *pl, mm_bos *b,
             }
         }
     }
-    rocket_bo_fini(fd, &b->wt_all);
+    if (rocket_bo_fini(fd, &b->wt_all) != 0) return -1.0;
     return now_ms() - ts;
 }
 
@@ -1352,7 +1352,7 @@ double mm_pack_input(int fd, const mm_plan *pl, mm_bos *b, const _Float16 *A)
             feat_scatter_tile(slot, A, pl->K, m0, k0, Mtile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &b->in_all);
+    if (rocket_bo_fini(fd, &b->in_all) != 0) return -1.0;
     return now_ms() - ts;
 }
 
@@ -1467,7 +1467,7 @@ double mm_pack_input_planes(int fd, const mm_plan *pl, mm_bos *b, const _Float16
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) return -1.0;
     if (!b->prezeroed) memset(b->in_all.ptr, 0, b->in_all.size);
     feat_scatter_planes_into(pl, (_Float16 *)b->in_all.ptr, At, lda, m_live, k_live);
-    rocket_bo_fini(fd, &b->in_all);
+    if (rocket_bo_fini(fd, &b->in_all) != 0) return -1.0;
     return now_ms() - ts;
 }
 
@@ -1478,7 +1478,7 @@ double mm_load_input(int fd, const mm_plan *pl, mm_bos *b, const _Float16 *packe
     double ts = now_ms();
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) return -1.0;
     memcpy(b->in_all.ptr, packed, mm_input_elems(pl) * sizeof(_Float16));
-    rocket_bo_fini(fd, &b->in_all);
+    if (rocket_bo_fini(fd, &b->in_all) != 0) return -1.0;
     return now_ms() - ts;
 }
 
@@ -1486,6 +1486,18 @@ double mm_load_input(int fd, const mm_plan *pl, mm_bos *b, const _Float16 *packe
  * PART 3 — Core compute / submit: CPU-accum, reuse, pipe, and KACC phases
  *          (and their readback / de-tile gather)
  * ##########################################################################*/
+
+/* Give a job its BOs: flush the regcmd (when given) and hand the output BO to the device. A
+ * failed sync means the job would run on programs or over lines the device cannot trust, so
+ * the caller must not submit. Returns 0 or ROCKET_E_DEVICE, never an errno: the KACC paths'
+ * callers read ROCKET_E_TILING (-2, also -ENOENT) as "take the other path". */
+static int mm_handoff(int fd, rocket_bo *regcmd, rocket_bo *out)
+{
+    if ((regcmd && rocket_bo_fini(fd, regcmd) != 0) ||
+        rocket_bo_prep(fd, out, 1, 0) != 0 || rocket_bo_fini(fd, out) != 0)
+        return ROCKET_E_DEVICE;
+    return 0;
+}
 
 static int mm_compute_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size_t ldc_planes,
                          double t_pack)
@@ -1531,8 +1543,9 @@ static int mm_compute_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) { ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0);
-                               t_sync += now_ms() - ts; }
+                if (nb == 0) { ts = now_ms(); ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+                               t_sync += now_ms() - ts;
+                               if (ret) { ret = ROCKET_E_DEVICE; goto done; } }
 
                 ts = now_ms();
                 size_t out_off = (size_t)nb * out_slot;
@@ -1559,10 +1572,9 @@ static int mm_compute_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size
                 if (nb == BATCH || done_tiles == total) {
                     mm_seal_chain(batch_chained, &b->regcmd, nb, tasks[0].regcmd_count);
                     ts = now_ms();
-                    rocket_bo_fini(fd, &b->regcmd);                  /* flush regcmds       */
-                    rocket_bo_prep(fd, &b->out_all, 1, 0);
-                    rocket_bo_fini(fd, &b->out_all);                 /* hand output to device */
+                    ret = mm_handoff(fd, &b->regcmd, &b->out_all);   /* flush regcmds, hand output over */
                     t_sync += now_ms() - ts;
+                    if (ret) goto done;
 
                     uint32_t in_h[]  = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle };
                     uint32_t out_h[] = { b->out_all.handle };
@@ -1708,8 +1720,9 @@ int mm_compute_reuse(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
         int n0 = ni * Nt, Ntile = (N - n0 < Nt) ? (N - n0) : Nt;
         int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-        if (nb == 0) { ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0);
-                       t_sync += now_ms() - ts; }
+        if (nb == 0) { ts = now_ms(); ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+                       t_sync += now_ms() - ts;
+                       if (ret) { ret = ROCKET_E_DEVICE; goto done; } }
 
         /* reuse only when not first-in-batch, same operand group, identical dims. */
         int dims_ok = (Mtile == p_Mt && Ntile == p_Nt && Ktile == p_Kt);
@@ -1748,10 +1761,9 @@ int mm_compute_reuse(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
 
         if (nb == BATCH || t == total - 1) {
             ts = now_ms();
-            rocket_bo_fini(fd, &b->regcmd);
-            rocket_bo_prep(fd, &b->out_all, 1, 0);
-            rocket_bo_fini(fd, &b->out_all);
+            ret = mm_handoff(fd, &b->regcmd, &b->out_all);
             t_sync += now_ms() - ts;
+            if (ret) goto done;
 
             uint32_t in_h[]  = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle };
             uint32_t out_h[] = { b->out_all.handle };
@@ -1827,7 +1839,7 @@ done:
 
 /* Build one batch into `slot` (regcmd BO + that slot's task array + metadata),
  * consuming up to BATCH tiles from the linear iterator *t_iter. Returns the tile
- * count (0 = none left), or -1 on gen failure. */
+ * count (0 = none left), or -1 on a gen or cache-sync failure. */
 static int pipe_build_batch(int fd, const mm_plan *pl, mm_bos *b, int slot,
                             int *t_iter, double *t_gen, double *t_sync)
 {
@@ -1846,7 +1858,10 @@ static int pipe_build_batch(int fd, const mm_plan *pl, mm_bos *b, int slot,
     uint64_t npu_regs[256] = {0};
     double ts;
 
-    ts = now_ms(); rocket_bo_prep(fd, rcbuf, 1, 0); *t_sync += now_ms() - ts;
+    ts = now_ms();
+    int rc = rocket_bo_prep(fd, rcbuf, 1, 0);
+    *t_sync += now_ms() - ts;
+    if (rc) return -1;
 
     int nb = 0;
     ts = now_ms();
@@ -1881,7 +1896,10 @@ static int pipe_build_batch(int fd, const mm_plan *pl, mm_bos *b, int slot,
     }
     *t_gen += now_ms() - ts;
 
-    ts = now_ms(); rocket_bo_fini(fd, rcbuf); *t_sync += now_ms() - ts;
+    ts = now_ms();
+    rc = rocket_bo_fini(fd, rcbuf);
+    *t_sync += now_ms() - ts;
+    if (rc) return -1;
     b->pnb[slot] = nb;
     return nb;
 }
@@ -1953,9 +1971,9 @@ int mm_compute_pipe(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, double t_
     for (;;) {
         /* hand cur's output BO to the device and submit (async) */
         ts = now_ms();
-        rocket_bo_prep(fd, ob[cur], 1, 0);
-        rocket_bo_fini(fd, ob[cur]);
+        ret = mm_handoff(fd, NULL, ob[cur]);
         t_sync += now_ms() - ts;
+        if (ret) goto done;
         uint32_t in_h[]  = { b->in_all.handle, b->wt_all.handle, rcb[cur]->handle };
         uint32_t out_h[] = { ob[cur]->handle };
         ts = now_ms();
@@ -1992,6 +2010,12 @@ finish:
     }
 
 done:
+    /* A batch may still be on the device when a later step fails. Its BOs are the context's,
+     * and the next call rewrites them, so wait it out (best effort: this call has failed). */
+    if (ret) {
+        if (b->out_all.handle) (void)rocket_bo_prep(fd, &b->out_all, 0, rocket_wait_ns());
+        if (b->out2.handle)    (void)rocket_bo_prep(fd, &b->out2, 0, rocket_wait_ns());
+    }
     return ret;
 }
 
@@ -2106,7 +2130,10 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
             int g = (nTiles - base < gcap) ? (nTiles - base) : gcap;
             int nt = 0;                            /* chained task slot counter */
 
-            ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0); t_sync += now_ms() - ts;
+            ts = now_ms();
+            ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+            t_sync += now_ms() - ts;
+            if (ret) { ret = ROCKET_E_DEVICE; goto done; }
 
             ts = now_ms();
             for (int ki = 0; ki < nKt; ki++) {
@@ -2152,10 +2179,10 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
             t_gen += now_ms() - ts;
 
             ts = now_ms();
-            rocket_bo_fini(fd, &b->regcmd);
-            rocket_bo_prep(fd, ping, 1, 0); rocket_bo_fini(fd, ping);
-            rocket_bo_prep(fd, pong, 1, 0); rocket_bo_fini(fd, pong);   /* both r/w in the kick */
+            ret = mm_handoff(fd, &b->regcmd, ping);
+            if (!ret) ret = mm_handoff(fd, NULL, pong);                 /* both r/w in the kick */
             t_sync += now_ms() - ts;
+            if (ret) goto done;
 
             /* ping and pong are both WRITTEN by the kick (and read intra-kick by the
              * device via the EW-add chain); they are the job's outputs. List them only
@@ -2202,7 +2229,10 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
             rocket_bo *dst = bufs[ki & 1], *src = bufs[(ki + 1) & 1];
             int p_mi = -1, p_ni = -1, p_Mt = -1, p_Nt = -1;   /* reuse prev-key (per ki-job) */
 
-            ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0); t_sync += now_ms() - ts;
+            ts = now_ms();
+            ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+            t_sync += now_ms() - ts;
+            if (ret) { ret = ROCKET_E_DEVICE; goto done; }
 
             ts = now_ms();
             for (int gi = 0; gi < g; gi++) {
@@ -2246,10 +2276,9 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
             t_gen += now_ms() - ts;
 
             ts = now_ms();
-            rocket_bo_fini(fd, &b->regcmd);
-            rocket_bo_prep(fd, dst, 1, 0);
-            rocket_bo_fini(fd, dst);               /* hand dst to device */
+            ret = mm_handoff(fd, &b->regcmd, dst);
             t_sync += now_ms() - ts;
+            if (ret) goto done;
 
             /* in-list: input, weights, regcmd, (+ src when accumulating: ERDMA reads it) */
             uint32_t in_h[4] = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle, src->handle };
@@ -2373,7 +2402,10 @@ int mm_compute_kacc_cube(int fd, const mm_plan *pl, mm_bos *b, rocket_bo *cube, 
         rocket_bo *dst = bufs[ki & 1], *src = bufs[(ki + 1) & 1];
         int p_mi = -1, p_Mt = -1, p_Nt = -1;
 
-        ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0); t_sync += now_ms() - ts;
+        ts = now_ms();
+        ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+        t_sync += now_ms() - ts;
+        if (ret) { ret = ROCKET_E_DEVICE; goto done; }
 
         ts = now_ms();
         for (int gi = 0; gi < g; gi++) {
@@ -2411,10 +2443,9 @@ int mm_compute_kacc_cube(int fd, const mm_plan *pl, mm_bos *b, rocket_bo *cube, 
         t_gen += now_ms() - ts;
 
         ts = now_ms();
-        rocket_bo_fini(fd, &b->regcmd);
-        rocket_bo_prep(fd, dst, 1, 0);
-        rocket_bo_fini(fd, dst);
+        ret = mm_handoff(fd, &b->regcmd, dst);
         t_sync += now_ms() - ts;
+        if (ret) goto done;
 
         uint32_t in_h[4] = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle, src->handle };
         uint32_t out_h[] = { dst->handle };
@@ -2747,6 +2778,10 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
                           N != b->last_N || nbatch != b->last_nbatch);
     int need_zero = gi || gw || layout_changed || !b->prezeroed;
     int need_zero_in = need_zero || b->in_stale;
+    /* Until both packs below are through, the BOs match no layout: a failure between them
+     * leaves one operand in the new layout and the other in the old one. Claiming neither
+     * makes the next run zero both, whatever its layout. */
+    b->prezeroed = 0;
 
     int    *bit_ = b->bit_, *bm0 = b->bm0, *bn0 = b->bn0, *bMtile = b->bMtile, *bNtile = b->bNtile;
     size_t *boff = b->boff;
@@ -2763,7 +2798,7 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
         if (need_zero_in) memset(b->in_all.ptr, 0, b->in_all.size);
         for (int it = 0; it < nbatch; it++)
             feat_scatter_into(&pl, (_Float16 *)b->in_all.ptr + (size_t)it * in_item, A[it]);
-        rocket_bo_fini(fd, &b->in_all);
+        if (rocket_bo_fini(fd, &b->in_all) != 0) { ret = ROCKET_E_DEVICE; goto fail; }
     }
     t_packA = now_ms() - ts;
 
@@ -2772,13 +2807,13 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
     if (need_zero) memset(b->wt_all.ptr, 0, b->wt_all.size);
     for (int it = 0; it < nbatch; it++)
         wt_scatter_into(&pl, (_Float16 *)b->wt_all.ptr + (size_t)it * wt_item, B[it]);
-    rocket_bo_fini(fd, &b->wt_all);
+    if (rocket_bo_fini(fd, &b->wt_all) != 0) { ret = ROCKET_E_DEVICE; goto fail; }
     t_packB = now_ms() - ts;
 
     /* in_all/wt_all now hold this layout's live lanes with zero padding -- unless A was
      * read in place, when in_all still holds whatever layout last packed it. */
     b->prezeroed = 1;
-    b->in_stale = Arm ? (b->in_stale || layout_changed) : 0;
+    b->in_stale = Arm ? (b->in_stale || need_zero) : 0;
     b->last_M = M; b->last_K = K; b->last_N = N; b->last_nbatch = nbatch;
 
     uint64_t npu_regs[256] = {0};
@@ -2797,8 +2832,9 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
                 for (int ki = 0; ki < nKt; ki++) {
                     int k0 = ki * pl.Kt, Ktile = (K - k0 < pl.Kt) ? (K - k0) : pl.Kt;
 
-                    if (nb == 0) { ts = now_ms(); rocket_bo_prep(fd, &b->regcmd, 1, 0);
-                                   t_sync += now_ms() - ts; }
+                    if (nb == 0) { ts = now_ms(); ret = rocket_bo_prep(fd, &b->regcmd, 1, 0);
+                                   t_sync += now_ms() - ts;
+                                   if (ret) { ret = ROCKET_E_DEVICE; goto fail; } }
                     ts = now_ms();
                     size_t out_off = (size_t)nb * out_slot;
                     /* A row-major operand is addressed at the tile's first element, with the
@@ -2837,14 +2873,12 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
                     if (nb == BATCH || done == total) {
                         mm_seal_chain(batch_chained, &b->regcmd, nb, tasks[0].regcmd_count);
                         ts = now_ms();
-                        rocket_bo_fini(fd, &b->regcmd);
                         /* A caller's C holds no dirty line here (rocket_mm_batch_run_rows'
                          * contract), so only the rolling cube BO is cleaned. */
-                        if (!Crm) {
-                            rocket_bo_prep(fd, &b->out_all, 1, 0);
-                            rocket_bo_fini(fd, &b->out_all);
-                        }
+                        ret = Crm ? rocket_bo_fini(fd, &b->regcmd)
+                                  : mm_handoff(fd, &b->regcmd, &b->out_all);
                         t_sync += now_ms() - ts;
+                        if (ret) { ret = ROCKET_E_DEVICE; goto fail; }
 
                         uint32_t in_h[]  = { Arm ? Arm->handle : b->in_all.handle,
                                              b->wt_all.handle, b->regcmd.handle };
@@ -2919,8 +2953,9 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
     return ROCKET_OK;
 
 fail:
-    /* The resident BOs are kept (the context owns them); the packed in/wt still hold a
-     * consistent zero-padded layout, so prezeroed/last_* stay valid for the next run. */
+    /* The resident BOs are kept (the context owns them). A failure before both packs were
+     * through left prezeroed clear, so the next run zeroes them; one after it leaves them
+     * packed and zero-padded, and prezeroed/last_* stay valid. */
     return ret;
 }
 
@@ -3073,7 +3108,7 @@ int rocket_matmul_int8_groupwise(int fd, int M, int K, int N,
                           slot, B, K, n0, k0, Ntile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> (M,K) int8 feature cube (C2=16) ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -3087,7 +3122,7 @@ int rocket_matmul_int8_groupwise(int fd, int M, int K, int N,
                             slot, A, K, m0, k0, Mtile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: host fp32 K-accumulation with per-group scales ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -3107,7 +3142,7 @@ int rocket_matmul_int8_groupwise(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -3131,9 +3166,8 @@ int rocket_matmul_int8_groupwise(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };
@@ -3244,7 +3278,7 @@ int rocket_matmul_int8(int fd, int M, int K, int N,
                           slot, B, K, n0, k0, Ntile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
     tB = now_ms() - tB;
 
     /* ---- pack input A[M,K] -> (M,K) int8 feature cube (C2=16) ---- */
@@ -3260,7 +3294,7 @@ int rocket_matmul_int8(int fd, int M, int K, int N,
                             slot, A, K, m0, k0, Mtile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
     tA = now_ms() - tA;
 
     /* ---- batched tile compute: host int64 K-accumulation (bit-exact oracle).
@@ -3290,7 +3324,12 @@ int rocket_matmul_int8(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) { tsx = now_ms(); rocket_bo_prep(fd, &regcmd, 1, 0); t_sync += now_ms() - tsx; }
+                if (nb == 0) {
+                    tsx = now_ms();
+                    ret = rocket_bo_prep(fd, &regcmd, 1, 0);
+                    t_sync += now_ms() - tsx;
+                    if (ret) { ret = ROCKET_E_DEVICE; goto free_host; }
+                }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -3313,9 +3352,8 @@ int rocket_matmul_int8(int fd, int M, int K, int N,
 
                 if (nb == BATCH || done_tiles == total) {
                     tsx = now_ms();
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
                     t_sync += now_ms() - tsx;
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
@@ -3458,7 +3496,7 @@ int rocket_matmul_int4_ex(int fd, int M, int K, int N,
             i4_wt_scatter(slot, B, (size_t)K, n0, k0, Ntile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> (K/32,M,32) int4 nibble feature cube ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -3471,7 +3509,7 @@ int rocket_matmul_int4_ex(int fd, int M, int K, int N,
             i4_feat_scatter(slot, A, (size_t)K, m0, k0, Mtile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: host int64 K-accumulation of int16 partials ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -3490,7 +3528,7 @@ int rocket_matmul_int4_ex(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -3512,9 +3550,8 @@ int rocket_matmul_int4_ex(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };
@@ -3629,7 +3666,7 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
             i4_wt_scatter(slot, B, (size_t)K, n0, k0, Ntile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> (K/32,M,32) int4 nibble feature cube ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -3642,7 +3679,7 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
             i4_feat_scatter(slot, A, (size_t)K, m0, k0, Mtile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: host fp32 K-accumulation with per-group scales ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -3660,7 +3697,7 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
             int n0 = ni * Nt, Ntile = (N - n0 < Nt) ? (N - n0) : Nt;
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
                     .m = (uint16_t)Mtile, .k = (uint16_t)Ktile, .n = (uint16_t)Ntile,
@@ -3682,9 +3719,8 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };
                     if ((ret = rocket_submit_tasks(fd, tasks, nb, in_h, 3, out_h, 1)) != 0) goto free_host;
@@ -3880,7 +3916,7 @@ int rocket_matmul_bf16(int fd, int M, int K, int N,
                           slot, B, K, n0, k0, Ntile, Ktile, f32_to_bf16);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> (K/8,M,8) bf16 feature cube (truncate) ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -3894,7 +3930,7 @@ int rocket_matmul_bf16(int fd, int M, int K, int N,
                             slot, A, K, m0, k0, Mtile, Ktile, f32_to_bf16);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: host fp32 (double) K-accumulation of fp32 partials ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -3913,7 +3949,7 @@ int rocket_matmul_bf16(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -3935,9 +3971,8 @@ int rocket_matmul_bf16(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };
@@ -4044,7 +4079,7 @@ int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
             wt_scatter_tile(slot, B, K, n0, k0, Ntile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> fp16 (K/8,M,8) feature cube (no truncation) ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -4057,7 +4092,7 @@ int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
             feat_scatter_tile(slot, A, K, m0, k0, Mtile, Ktile);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: fp32 NPU output, host fp64 K-accumulation ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -4076,7 +4111,7 @@ int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -4098,9 +4133,8 @@ int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };
@@ -4213,7 +4247,7 @@ int rocket_matmul_tf32(int fd, int M, int K, int N,
                           slot, B, K, n0, k0, Ntile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &wt_all);
+    if (rocket_bo_fini(fd, &wt_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- pack input A[M,K] -> (K/4,M,4) fp32 feature cube (RAW, no trunc) ---- */
     if (rocket_bo_prep(fd, &in_all, 1, 0) != 0) { ret = -1; goto free_bos; }
@@ -4227,7 +4261,7 @@ int rocket_matmul_tf32(int fd, int M, int K, int N,
                             slot, A, K, m0, k0, Mtile, Ktile, MM_ID);
         }
     }
-    rocket_bo_fini(fd, &in_all);
+    if (rocket_bo_fini(fd, &in_all) != 0) { ret = ROCKET_E_DEVICE; goto free_bos; }
 
     /* ---- batched tile compute: host fp32 (double) K-accumulation of fp32 partials ---- */
     rocket_task_desc *tasks = malloc(BATCH * sizeof(*tasks));
@@ -4246,7 +4280,7 @@ int rocket_matmul_tf32(int fd, int M, int K, int N,
             for (int ki = 0; ki < nKt; ki++) {
                 int k0 = ki * Kt, Ktile = (K - k0 < Kt) ? (K - k0) : Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &regcmd, 1, 0) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                 size_t out_off = (size_t)nb * out_slot;
                 gemm_params_t p = {
@@ -4268,9 +4302,8 @@ int rocket_matmul_tf32(int fd, int M, int K, int N,
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
-                    rocket_bo_fini(fd, &regcmd);
-                    rocket_bo_prep(fd, &out_all, 1, 0);
-                    rocket_bo_fini(fd, &out_all);
+                    if (rocket_bo_fini(fd, &regcmd) != 0 || rocket_bo_prep(fd, &out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &out_all) != 0) { ret = ROCKET_E_DEVICE; goto free_host; }
 
                     uint32_t in_h[]  = { in_all.handle, wt_all.handle, regcmd.handle };
                     uint32_t out_h[] = { out_all.handle };

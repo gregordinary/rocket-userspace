@@ -659,10 +659,16 @@ static void concat_link(rocket_graph_plan *g)
         if (chans > L->oc) {
             size_t g0 = (size_t)(L->oc / 16u);
             size_t bytes = ((size_t)chans / 16u - g0) * (size_t)L->oh * L->ow * 16u;
-            rocket_bo_prep(g->fd, &g->buf[j].bo, 1, 0);
+            if (rocket_bo_prep(g->fd, &g->buf[j].bo, 1, 0) != 0) {
+                rocket_rk3576_cube_free(g->fd, &g->buf[j]);
+                continue;
+            }
             memset((char *)g->buf[j].bo.ptr + g0 * (size_t)L->oh * L->ow * 16u,
                    (unsigned char)(int8_t)L->out_zp, bytes);
-            rocket_bo_fini(g->fd, &g->buf[j].bo);
+            if (rocket_bo_fini(g->fd, &g->buf[j].bo) != 0) {   /* the tail is not there to read */
+                rocket_rk3576_cube_free(g->fd, &g->buf[j]);
+                continue;
+            }
         }
         /* (3) the producers' slices and the consumers' view. */
         if (rocket_rk3576_cube_slice(&g->buf[j], 0u, chans, &view) != ROCKET_OK ||
@@ -784,10 +790,16 @@ static void tail_link(rocket_graph_plan *g)
             continue;
         g0 = (size_t)(L->oc / 16u);
         bytes = ((size_t)chans / 16u - g0) * (size_t)L->oh * L->ow * 16u;
-        rocket_bo_prep(g->fd, &g->buf[i].bo, 1, 0);
+        if (rocket_bo_prep(g->fd, &g->buf[i].bo, 1, 0) != 0) {
+            rocket_rk3576_cube_free(g->fd, &g->buf[i]);
+            continue;
+        }
         memset((char *)g->buf[i].bo.ptr + g0 * (size_t)L->oh * L->ow * 16u,
                (unsigned char)(int8_t)L->out_zp, bytes);
-        rocket_bo_fini(g->fd, &g->buf[i].bo);
+        if (rocket_bo_fini(g->fd, &g->buf[i].bo) != 0) {   /* the tail is not there to read */
+            rocket_rk3576_cube_free(g->fd, &g->buf[i]);
+            continue;
+        }
 
         if (rocket_rk3576_cube_slice(&g->buf[i], 0u, chans, &dst) != ROCKET_OK) ok = 0;
         view = dst;

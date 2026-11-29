@@ -527,7 +527,7 @@ static int run_dpu_lut(int fd, lut_act_params_t *p, const _Float16 *in, _Float16
         p->output_iova = out_bo.dma_address;
         p->tasks      = regs;
 
-        rocket_bo_prep(fd, &in_bo, 1, 0);
+        if (rocket_bo_prep(fd, &in_bo, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
         /* Zero only the TAIL the chunk does not cover. The BO is sized at the tile cap
          * and reused across chunks, so the memcpy overwrites all but that tail -- zeroing
          * the whole thing was a second full pass over the cap on every chunk, and the
@@ -537,7 +537,7 @@ static int run_dpu_lut(int fd, lut_act_params_t *p, const _Float16 *in, _Float16
             size_t used = (size_t)cn * sizeof(_Float16);
             if (used < in_bo.size) memset((char *)in_bo.ptr + used, 0, in_bo.size - used);
         }
-        rocket_bo_fini(fd, &in_bo);
+        if (rocket_bo_fini(fd, &in_bo) != 0) { rc = ROCKET_E_DEVICE; goto out; }
 
         int g = gen_lut_activation_fp16(p);
         if (g != 0 || p->task_count <= 0 ||
@@ -545,9 +545,9 @@ static int run_dpu_lut(int fd, lut_act_params_t *p, const _Float16 *in, _Float16
             ROCKET_LOGE("run_dpu_lut: gen failed (%d, count=%d)\n", g, p->task_count);
             goto out;
         }
-        rocket_bo_prep(fd, &out_bo, 1, 0);
+        if (rocket_bo_prep(fd, &out_bo, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
         memset(out_bo.ptr, 0, out_bo.size);
-        rocket_bo_fini(fd, &out_bo);
+        if (rocket_bo_fini(fd, &out_bo) != 0) { rc = ROCKET_E_DEVICE; goto out; }
 
         {
             rocket_bo *const ins[] = { &in_bo };
@@ -825,12 +825,12 @@ static int ew_binary_fp16(int fd, const _Float16 *a, const _Float16 *b,
     }
 
     /* identity weights I_NN (built once, reused for every tile) */
-    rocket_bo_prep(fd, &wt, 1, 0);
+    if (rocket_bo_prep(fd, &wt, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
     memset(wt.ptr, 0, wt.size);
     for (int kk = 1; kk <= NN; kk++)
         for (int c = 1; c <= NN; c++)
             ((_Float16 *)wt.ptr)[gemm_weight_index_fp16(NN, kk, c)] = (_Float16)(kk == c ? 1.0f : 0.0f);
-    rocket_bo_fini(fd, &wt);
+    if (rocket_bo_fini(fd, &wt) != 0) { rc = ROCKET_E_DEVICE; goto out; }
 
     for (int base = 0; base < n; base += M_TILE * NN) {
         int telems = n - base; if (telems > M_TILE * NN) telems = M_TILE * NN;
@@ -839,8 +839,11 @@ static int ew_binary_fp16(int fd, const _Float16 *a, const _Float16 *b,
         M = (M + 3) & ~3;
 
         /* pack a -> feature cube, b -> operand cube (output layout); zero the pad */
-        rocket_bo_prep(fd, &in_bo, 1, 0); memset(in_bo.ptr, 0, in_bo.size);
-        rocket_bo_prep(fd, &op_bo, 1, 0); memset(op_bo.ptr, 0, op_bo.size);
+        if (rocket_bo_prep(fd, &in_bo, 1, 0) != 0 || rocket_bo_prep(fd, &op_bo, 1, 0) != 0) {
+            rc = ROCKET_E_DEVICE; goto out;
+        }
+        memset(in_bo.ptr, 0, in_bo.size);
+        memset(op_bo.ptr, 0, op_bo.size);
         {
             _Float16 *ip = in_bo.ptr, *bp = op_bo.ptr;
             for (int t = 0; t < telems; t++) {
@@ -849,10 +852,10 @@ static int ew_binary_fp16(int fd, const _Float16 *a, const _Float16 *b,
                 bp[pos] = (op == EW_OP_SUB) ? (_Float16)(-(float)b[base + t]) : b[base + t];
             }
         }
-        rocket_bo_fini(fd, &in_bo);
-        rocket_bo_fini(fd, &op_bo);
-
-        rocket_bo_prep(fd, &out_bo, 1, 0); memset(out_bo.ptr, 0, out_bo.size); rocket_bo_fini(fd, &out_bo);
+        if (rocket_bo_fini(fd, &in_bo) != 0 || rocket_bo_fini(fd, &op_bo) != 0 ||
+            rocket_bo_prep(fd, &out_bo, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
+        memset(out_bo.ptr, 0, out_bo.size);
+        if (rocket_bo_fini(fd, &out_bo) != 0) { rc = ROCKET_E_DEVICE; goto out; }
 
         gemm_params_t p = { .m = (uint16_t)M, .k = (uint16_t)NN, .n = (uint16_t)NN,
             .input_iova   = (uint32_t)in_bo.dma_address,

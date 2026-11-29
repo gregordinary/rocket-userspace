@@ -177,10 +177,9 @@ int rocket_ffn_fp16_fused(int fd, int M, int H, int I,
     if (rocket_bo_alloc32(fd, cube_bytes, &cube_u) != 0) goto fb;
 
     /* gate = x·Wg^T, up = x·Wu^T — each left as a FULL output cube (no de-tile). */
-    mm_pack_input(fd,   &plg, &bg, x);
-    mm_pack_weights(fd, &plg, &bg, Wg);
-    mm_pack_input(fd,   &plu, &bu, x);
-    mm_pack_weights(fd, &plu, &bu, Wu);
+    if (mm_pack_input(fd, &plg, &bg, x) < 0 || mm_pack_weights(fd, &plg, &bg, Wg) < 0 ||
+        mm_pack_input(fd, &plu, &bu, x) < 0 || mm_pack_weights(fd, &plu, &bu, Wu) < 0)
+        goto fb;                                                           /* sync failed (logged) */
     if (mm_compute_kacc_cube(fd, &plg, &bg, &cube_g, 0.0) != 0) goto fb;   /* incl. E_TILING -> fall back */
     if (mm_compute_kacc_cube(fd, &plu, &bu, &cube_u, 0.0) != 0) goto fb;
 
@@ -200,7 +199,7 @@ int rocket_ffn_fp16_fused(int fd, int M, int H, int I,
 
     /* out = prod·Wd^T — the down matmul reads the product cube DIRECTLY as its input BO
      * (alias in_all, same IOVA, no host touch of the [M,I] intermediate). */
-    mm_pack_weights(fd, &pld, &bd, Wd);
+    if (mm_pack_weights(fd, &pld, &bd, Wd) < 0) { rc = ROCKET_E_DEVICE; goto fb_free; }
     {
         rocket_bo saved = bd.in_all;
         bd.in_all = cube_g;
@@ -318,8 +317,8 @@ int rocket_mlp_fp16_fused(int fd, int M, int Din, int Dff, int Dout,
     if (rocket_bo_alloc32(fd, cube_bytes, &cube) != 0) goto fb;   /* 32-bit address fields */
 
     /* fc1 = x·W1^T, left as a FULL output cube (no de-tile) */
-    mm_pack_input(fd,   &p1, &b1m, x);
-    mm_pack_weights(fd, &p1, &b1m, W1);
+    if (mm_pack_input(fd, &p1, &b1m, x) < 0 || mm_pack_weights(fd, &p1, &b1m, W1) < 0)
+        goto fb;                                                           /* sync failed (logged) */
     if (mm_compute_kacc_cube(fd, &p1, &b1m, &cube, 0.0) != 0) goto fb;
 
     /* + b1 on the cube: scatter the per-channel bias into cube layout, flat ew-add */
@@ -338,7 +337,7 @@ int rocket_mlp_fp16_fused(int fd, int M, int Din, int Dff, int Dout,
     if (rocket_bo_fini(fd, &cube) != 0) { rc = ROCKET_E_DEVICE; goto fb_free; }
 
     /* out = act·W2^T — fc2 reads the cube directly as its input BO */
-    mm_pack_weights(fd, &p2, &b2m, W2);
+    if (mm_pack_weights(fd, &p2, &b2m, W2) < 0) { rc = ROCKET_E_DEVICE; goto fb_free; }
     {
         rocket_bo saved = b2m.in_all;
         b2m.in_all = cube;

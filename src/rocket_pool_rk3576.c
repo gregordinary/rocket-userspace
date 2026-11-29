@@ -553,10 +553,9 @@ static int r76p_gen(struct rocket_pool_int8_rk3576_handle *h, const char *entry)
 
     if (rc != ROCKET_OK) return rc;
     h->task_count = nops;
-    rocket_bo_prep(h->fd, &h->rc, 1, 0);
+    if (rocket_bo_prep(h->fd, &h->rc, 1, 0) != 0) return ROCKET_E_DEVICE;
     memcpy(h->rc.ptr, ops, (size_t)nops * sizeof(uint64_t));
-    rocket_bo_fini(h->fd, &h->rc);
-    return ROCKET_OK;
+    return rocket_bo_fini(h->fd, &h->rc) == 0 ? ROCKET_OK : ROCKET_E_DEVICE;
 }
 
 /* THE CHAIN'S VIEW OF THIS HANDLE. See rocket_rk3576_internal.h for why a pool may sit in
@@ -688,11 +687,13 @@ rocket_pool_int8_pack_rk3576(int fd, const rocket_pool_desc *d, int in_zp)
      * channel, so what the padding channels of the last group hold never reaches a live
      * channel's output and is never de-scattered — but the PPU reads them, so they have
      * to hold something defined. */
-    rocket_bo_prep(fd, &h->in, 1, 0);
+    if (rocket_bo_prep(fd, &h->in, 1, 0) != 0) {
+        rocket_pool_int8_free_rk3576(fd, h);
+        return NULL;
+    }
     memset(h->in.ptr, 0, h->in_bytes);
-    rocket_bo_fini(fd, &h->in);
-
-    if (r76p_lag_build(h, entry) != ROCKET_OK || r76p_gen(h, entry) != ROCKET_OK) {
+    if (rocket_bo_fini(fd, &h->in) != 0 || r76p_lag_build(h, entry) != ROCKET_OK ||
+        r76p_gen(h, entry) != ROCKET_OK) {
         rocket_pool_int8_free_rk3576(fd, h);
         return NULL;
     }
@@ -755,9 +756,15 @@ int rocket_pool_int8_cube_in_rk3576(rocket_pool_int8_rk3576_handle *h,
     if (!src) {
         if (!h->cube_in) return ROCKET_OK;
         if (rocket_bo_alloc32(h->fd, h->in_bytes, &h->in) < 0) return ROCKET_E_NOMEM;
-        rocket_bo_prep(h->fd, &h->in, 1, 0);
+        if (rocket_bo_prep(h->fd, &h->in, 1, 0) != 0) {
+            rocket_bo_free(h->fd, &h->in);
+            return ROCKET_E_DEVICE;
+        }
         memset(h->in.ptr, 0, h->in_bytes);
-        rocket_bo_fini(h->fd, &h->in);
+        if (rocket_bo_fini(h->fd, &h->in) != 0) {
+            rocket_bo_free(h->fd, &h->in);
+            return ROCKET_E_DEVICE;
+        }
         h->cube_in = 0;
         h->src_off = 0;
         h->src_pitch = 0;
@@ -1395,7 +1402,8 @@ int rocket_pool_int8_rk3576_lag_check(int fd, rocket_pool_int8_rk3576_handle *h,
     if (!r76p_lagcheck_on() || !r76p_lag_observable(&h->d)) return 1;
     if (h->lag_npos) {
         struct r76p_lag_score sc;
-        rocket_bo_prep(fd, &h->src, 0, 2000000000ull);
+        /* A check that cannot read its input has not passed. */
+        if (rocket_bo_prep(fd, &h->src, 0, 2000000000ull) != 0) return 0;
         ok = r76p_divisor_ok(h, NULL, (const int8_t *)surf, h->lag_pos, h->lag_npos, &sc);
         rocket_bo_fini(fd, &h->src);
         h->lag_calls++;
@@ -1544,7 +1552,7 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
         const int windowed = (pitch != h->iw || col != 0u);
         unsigned g = 0;
         t0 = R76P_T(prof);
-        rocket_bo_prep(fd, &h->in, 1, 0);
+        if (rocket_bo_prep(fd, &h->in, 1, 0) != 0) return ROCKET_E_DEVICE;
         {
             int8_t *cube = (int8_t *)h->in.ptr;
             for (; g + C2 <= h->c; g += C2) {
@@ -1576,7 +1584,7 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
                 }
             }
         }
-        rocket_bo_fini(fd, &h->in);
+        if (rocket_bo_fini(fd, &h->in) != 0) return ROCKET_E_DEVICE;
         R76P_ACC(prof, scatter_us, t0);
     }
 
@@ -1611,9 +1619,9 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
         prof.attempts++;
         if (stamp) {
             t0 = R76P_T(prof);
-            rocket_bo_prep(fd, osurf, 1, 0);
+            if (rocket_bo_prep(fd, osurf, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
             memset((char *)osurf->ptr + ooff, stamp, h->out_bytes);
-            rocket_bo_fini(fd, osurf);
+            if (rocket_bo_fini(fd, osurf) != 0) { rc = ROCKET_E_DEVICE; goto out; }
             R76P_ACC(prof, stamp_us, t0);
         }
         t0 = R76P_T(prof);
@@ -1674,7 +1682,10 @@ int rocket_pool_int8_prepacked_rk3576(int fd, rocket_pool_int8_rk3576_handle *h,
             int ok;
             struct r76p_lag_score sc;
             double tl = R76P_T(prof);
-            if (!in) rocket_bo_prep(fd, &h->src, 0, 2000000000ull);
+            if (!in && rocket_bo_prep(fd, &h->src, 0, 2000000000ull) != 0) {
+                rc = ROCKET_E_DEVICE;
+                goto out;
+            }
             ok = r76p_divisor_ok(h, in, (const int8_t *)osurf->ptr + ooff, h->lag_pos, nlag,
                                  &sc);
             if (!in) rocket_bo_fini(fd, &h->src);

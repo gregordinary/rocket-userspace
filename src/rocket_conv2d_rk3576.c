@@ -478,7 +478,7 @@ static int r76_task_wrote_late(int fd, struct r76_conv_bos *b,
     ts.tv_nsec = (long)(us % 1000000) * 1000L;
     nanosleep(&ts, NULL);
 
-    rocket_bo_prep(fd, &b->out, 0, 0);
+    if (rocket_bo_prep(fd, &b->out, 0, 0) != 0) return 0;      /* not seen, so not arrived */
     wrote = r76_all_wrote((const unsigned char *)b->out.ptr, e, ne, stamp, NULL);
     rocket_bo_fini(fd, &b->out);
     return wrote;
@@ -619,7 +619,7 @@ static int r76_submit_ops(int fd, struct r76_conv_bos *b, const uint64_t *ops,
         int srv, retired = 0;
         uint64_t tjob, jns;
 
-        rocket_bo_prep(fd, &b->rc, 1, 0);
+        if (rocket_bo_prep(fd, &b->rc, 1, 0) != 0) return ROCKET_E_DEVICE;
         if (chained) {
             if (r76_chain_stream(b, td, ops, task_ops, ne) != 0) {
                 ROCKET_LOGE("%s: the chained row stream could not be laid out\n", entry);
@@ -644,7 +644,7 @@ static int r76_submit_ops(int fd, struct r76_conv_bos *b, const uint64_t *ops,
         } else {
             memcpy(b->rc.ptr, ops, (size_t)task_ops * sizeof(uint64_t));
         }
-        rocket_bo_fini(fd, &b->rc);
+        if (rocket_bo_fini(fd, &b->rc) != 0) return ROCKET_E_DEVICE;
         if (lead) {
             td[0].regcmd = b->lut.dma_address;
             td[0].regcmd_count = b->lut_ops;
@@ -685,8 +685,9 @@ static int r76_submit_ops(int fd, struct r76_conv_bos *b, const uint64_t *ops,
                                       &missing);
             retired = rocket_rk3576_score_retired(entry, jns, wrote);
             if (retired) r76_restamp((unsigned char *)b->out.ptr, e, ne, stamp);
-            rocket_bo_fini(fd, &b->out);
+            const int frc = rocket_bo_fini(fd, &b->out);
             if (wrote && !retired) return ROCKET_OK;
+            if (frc) return ROCKET_E_DEVICE;       /* the re-stamp did not reach the device */
         }
         if (!retired && r76_task_wrote_late(fd, b, e, ne, stamp)) {
             ROCKET_LOGD("%s: the surface arrived after the fence, not with it — a "
@@ -2330,16 +2331,16 @@ static int r76_wtile_pack(const char *entry, r76_w *h, unsigned t, const int8_t 
     /* THE TAIL A DIRECT CONSUMER WALKS, filled once. See r76_surf_bytes(). */
     s->tail_zp = 0;
     if (!h->out_ext.ptr && surf_bytes > obytes) {
-        rocket_bo_prep(h->fd, &s->out, 1, 0);
+        if (rocket_bo_prep(h->fd, &s->out, 1, 0) != 0) return ROCKET_E_DEVICE;
         memset((char *)s->out.ptr + obytes, (unsigned char)(int8_t)h->out_zp,
                surf_bytes - obytes);
-        rocket_bo_fini(h->fd, &s->out);
+        if (rocket_bo_fini(h->fd, &s->out) != 0) return ROCKET_E_DEVICE;
         s->tail_zp = 1;
     }
 
     /* The WEIGHT cube is per-tile and each tile is its own convolution, so its group count
      * follows the tile rather than the whole output-channel count. */
-    rocket_bo_prep(h->fd, &s->w, 1, 0);
+    if (rocket_bo_prep(h->fd, &s->w, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
     memset(s->w.ptr, 0, w_bytes);
     {
         int8_t *cube = (int8_t *)s->w.ptr;
@@ -2417,7 +2418,7 @@ static int r76_wtile_pack(const char *entry, r76_w *h, unsigned t, const int8_t 
             }
         }
     }
-    rocket_bo_fini(h->fd, &s->w);
+    if (rocket_bo_fini(h->fd, &s->w) != 0) { rc = ROCKET_E_DEVICE; goto out; }
     R76_ACC(*prof, w_us, pt0);
     pt0 = R76_PT(*prof);
 
@@ -2478,7 +2479,7 @@ static int r76_wtile_pack(const char *entry, r76_w *h, unsigned t, const int8_t 
         }
         if (err > h->worst_rel_err) h->worst_rel_err = err;
     }
-    rocket_bo_prep(h->fd, &s->coeff, 1, 0);
+    if (rocket_bo_prep(h->fd, &s->coeff, 1, 0) != 0) { rc = ROCKET_E_DEVICE; goto out; }
     if (h->dw)       rocket_rk3576_pack_coeff_dw_perc(s->coeff.ptr, coeff_bytes, A,
                                                       ocreg, Cmul, 1);
     else if (Cmul)   rocket_rk3576_pack_coeff_perc(s->coeff.ptr, coeff_bytes, A, ocreg,
@@ -2494,7 +2495,7 @@ static int r76_wtile_pack(const char *entry, r76_w *h, unsigned t, const int8_t 
         rocket_bo_fini(h->fd, &s->coeff);
         rc = ROCKET_E_SHAPE; goto out;
     }
-    rocket_bo_fini(h->fd, &s->coeff);
+    if (rocket_bo_fini(h->fd, &s->coeff) != 0) { rc = ROCKET_E_DEVICE; goto out; }
     R76_ACC(*prof, coeff_us, pt0);
 
 out:
@@ -2567,7 +2568,7 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
              * lane — the pad the hardware would otherwise synthesize as a dead 0. Neither
              * region is written again: the per-call pack covers the live window exactly. */
             if (h->ICP != h->IC || h->ext_lead) {
-                rocket_bo_prep(h->fd, &h->in, 1, 0);
+                if (rocket_bo_prep(h->fd, &h->in, 1, 0) != 0) return ROCKET_E_DEVICE;
                 memset(h->in.ptr, 0, h->in_bytes);
                 if (h->ext_lead && h->in_zp) {
                     int8_t *img = (int8_t *)h->in.ptr;
@@ -2576,10 +2577,10 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
                         for (c = 0; c < h->IC; c++)
                             img[q * h->ICP + c] = (int8_t)h->in_zp;
                 }
-                rocket_bo_fini(h->fd, &h->in);
+                if (rocket_bo_fini(h->fd, &h->in) != 0) return ROCKET_E_DEVICE;
             }
         }
-        rocket_bo_prep(h->fd, &h->in, 1, 0);
+        if (rocket_bo_prep(h->fd, &h->in, 1, 0) != 0) return ROCKET_E_DEVICE;
         if (h->ext_lead) {
             /* The live window, row by row, into an image that is wider than it: the
              * interleave is the same one, and what changes is where each row lands. */
@@ -2596,7 +2597,7 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
                     for (q = 0; q < h->src_iw; q++) row[q * h->ICP] = sp[0][q];
                 }
             }
-            rocket_bo_fini(h->fd, &h->in);
+            if (rocket_bo_fini(h->fd, &h->in) != 0) return ROCKET_E_DEVICE;
             return ROCKET_OK;
         }
         for (c = 0; c < h->ICP; c++)
@@ -2610,12 +2611,12 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
             size_t q;
             for (q = 0; q < px; q++) img[q * h->ICP] = sp[0][q];
         }
-        rocket_bo_fini(h->fd, &h->in);
+        if (rocket_bo_fini(h->fd, &h->in) != 0) return ROCKET_E_DEVICE;
         return ROCKET_OK;
     }
     if (!h->in.ptr) {
         if (rocket_bo_alloc32(h->fd, h->in_bytes, &h->in) < 0) return ROCKET_E_NOMEM;
-        rocket_bo_prep(h->fd, &h->in, 1, 0);
+        if (rocket_bo_prep(h->fd, &h->in, 1, 0) != 0) return ROCKET_E_DEVICE;
         /* Only on the allocation. The channels past `ic` are the cube's padding and nothing
          * writes them again, while every live channel is fully overwritten below — so a
          * reused cube needs the scatter and not the fill.
@@ -2626,7 +2627,7 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
          * that output position fell outside the plane. See h->taps in r76_w_prepare(). */
         memset(h->in.ptr, (unsigned char)(int8_t)h->in_zp, h->in_bytes);
     } else {
-        rocket_bo_prep(h->fd, &h->in, 1, 0);
+        if (rocket_bo_prep(h->fd, &h->in, 1, 0) != 0) return ROCKET_E_DEVICE;
     }
     /* The channel-group arithmetic is hoisted out of the pixel loop. A CHW tensor and an
      * NC1HWC2 cube are a transpose, not a copy, so this stays a strided store — but
@@ -2651,7 +2652,7 @@ static int r76_feature_pack(r76_w *h, const int8_t *in)
                         (unsigned char)(int8_t)h->in_zp);
         }
     }
-    rocket_bo_fini(h->fd, &h->in);
+    if (rocket_bo_fini(h->fd, &h->in) != 0) return ROCKET_E_DEVICE;
     return ROCKET_OK;
 }
 
@@ -2715,10 +2716,16 @@ static int r76_int8_exec(const char *entry, r76_w *h, const int8_t *W,
             return ROCKET_E_UNSUPPORTED;
         }
         h->lut_ops = lp.task_count;
-        rocket_bo_prep(h->fd, &h->lut_bo, 1, 0);
-        memcpy(h->lut_bo.ptr, lops, (size_t)lp.task_count * sizeof(uint64_t));
-        rocket_bo_fini(h->fd, &h->lut_bo);
+        int lrc = rocket_bo_prep(h->fd, &h->lut_bo, 1, 0);
+        if (lrc == 0) {
+            memcpy(h->lut_bo.ptr, lops, (size_t)lp.task_count * sizeof(uint64_t));
+            lrc = rocket_bo_fini(h->fd, &h->lut_bo);
+        }
         free(lops);
+        if (lrc) {                  /* dropped, so that the next call loads the table again */
+            rocket_bo_free(h->fd, &h->lut_bo);
+            return ROCKET_E_DEVICE;
+        }
     }
 
     for (ti = 0; ti < h->ntile; ti++) {
@@ -2815,9 +2822,9 @@ static int r76_int8_exec(const char *entry, r76_w *h, const int8_t *W,
          * belongs to another producer, and stamping it would erase a surface that has
          * already been written this inference. */
         if (stamp && !s->stamped) {
-            rocket_bo_prep(h->fd, surf, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(h->fd, surf, 1, 0));
             memset((char *)surf->ptr + ooff, stamp, obytes);
-            rocket_bo_fini(h->fd, surf);
+            R76_SYNC(rc, rocket_bo_fini(h->fd, surf));
         }
         s->stamped = 0;
 
@@ -2898,7 +2905,7 @@ static int r76_int8_exec(const char *entry, r76_w *h, const int8_t *W,
          * bucket, and a lever aimed at the de-scatter would be aimed at the wrong thing. */
         {
             double dt0 = R76_PT(prof);
-            rocket_bo_prep(h->fd, surf, 0, 2000000000ull);
+            R76_SYNC(rc, rocket_bo_prep(h->fd, surf, 0, 2000000000ull));
             R76_ACC(prof, drain_us, dt0);
         }
         /* The same hoist on the way back: y*ow + x is the pixel index, contiguous in the
@@ -2922,7 +2929,8 @@ static int r76_int8_exec(const char *entry, r76_w *h, const int8_t *W,
             memset((char *)surf->ptr + ooff, stamp, obytes);
             s->stamped = 1;
         }
-        rocket_bo_fini(h->fd, surf);
+        if (rocket_bo_fini(h->fd, surf) != 0)
+            s->stamped = 0;             /* the output is read; the next call stamps afresh */
         R76_ACC(prof, read_us, pt0);
 
         /* A transient call holds one tile's cube at a time, as it did before residency. */
@@ -3939,9 +3947,15 @@ int rocket_rk3576_cube_alloc(int fd, unsigned c, unsigned h, unsigned w,
     /* A cube a producer has not written yet is not zero — it is whatever the pages carry —
      * and a consumer reading a slice nobody filled would compute on that silently. The
      * bracket is the rule, never a bare memset: dirty lines race the DPU's own DMA. */
-    rocket_bo_prep(fd, &out->bo, 1, 0);
+    if (rocket_bo_prep(fd, &out->bo, 1, 0) != 0) {
+        rocket_bo_free(fd, &out->bo);
+        return ROCKET_E_DEVICE;
+    }
     memset(out->bo.ptr, 0, (size_t)groups * h * w * C2);
-    rocket_bo_fini(fd, &out->bo);
+    if (rocket_bo_fini(fd, &out->bo) != 0) {
+        rocket_bo_free(fd, &out->bo);
+        return ROCKET_E_DEVICE;
+    }
     out->fd = fd;
     out->c = c; out->h = h; out->w = w;
     out->groups = groups;
@@ -4043,10 +4057,10 @@ int rocket_conv2d_int8_cube_out_at_rk3576(rocket_conv2d_int8_weights_rk3576 *h,
                 return ROCKET_E_NOMEM;
             }
             if (surf_bytes > obytes) {
-                rocket_bo_prep(h->fd, &h->tile[0].out, 1, 0);
+                if (rocket_bo_prep(h->fd, &h->tile[0].out, 1, 0) != 0) return ROCKET_E_DEVICE;
                 memset((char *)h->tile[0].out.ptr + obytes,
                        (unsigned char)(int8_t)h->out_zp, surf_bytes - obytes);
-                rocket_bo_fini(h->fd, &h->tile[0].out);
+                if (rocket_bo_fini(h->fd, &h->tile[0].out) != 0) return ROCKET_E_DEVICE;
                 h->tile[0].tail_zp = 1;
             }
         }
@@ -4767,9 +4781,15 @@ rocket_chain_new_rk3576(int fd, const rocket_chain_node_rk3576 *nd, unsigned n)
                         entry);
             return NULL;
         }
-        rocket_bo_prep(fd, &h0->in, 1, 0);
-        memset(h0->in.ptr, (unsigned char)(int8_t)h0->in_zp, h0->in_bytes);
-        rocket_bo_fini(fd, &h0->in);
+        int frc = rocket_bo_prep(fd, &h0->in, 1, 0);
+        if (frc == 0) {
+            memset(h0->in.ptr, (unsigned char)(int8_t)h0->in_zp, h0->in_bytes);
+            frc = rocket_bo_fini(fd, &h0->in);
+        }
+        if (frc) {                  /* the fill is only made on the allocation: drop both */
+            rocket_bo_free(fd, &h0->in);
+            return NULL;
+        }
     }
 
     c = calloc(1, sizeof *c);
@@ -4920,7 +4940,7 @@ rocket_chain_new_rk3576(int fd, const rocket_chain_node_rk3576 *nd, unsigned n)
     /* Lay the whole stream out and link it, across layer boundaries as well as inside them.
      * The last program's forward link is cleared: the hardware halts there on TASK_NUMBER,
      * but a live address would have the PC prefetch past the chain. */
-    rocket_bo_prep(fd, &c->rc, 1, 0);
+    if (rocket_bo_prep(fd, &c->rc, 1, 0) != 0) goto fail;
     for (i = 0; i < n; i++) {
         unsigned t;
         for (t = 0; t < c->layer[i].ntask; t++) {
@@ -4945,7 +4965,7 @@ rocket_chain_new_rk3576(int fd, const rocket_chain_node_rk3576 *nd, unsigned n)
         rocket_bo_fini(fd, &c->rc);
         goto fail;
     }
-    rocket_bo_fini(fd, &c->rc);
+    if (rocket_bo_fini(fd, &c->rc) != 0) goto fail;
 
     /* EACH BO ONCE, ACROSS BOTH LISTS. The driver locks every BO of a job through
      * drm_exec and locking one twice is EALREADY, which rejects the submit — so an
@@ -5355,12 +5375,27 @@ static int r76_guard_open(rocket_conv2d_int8_chain_rk3576 *c, rocket_bo *surf)
 }
 
 /* Hands every one of them back, in the order they were opened. Safe wherever the pass
- * stops: the set holds what was actually synced, so an early exit closes exactly that. */
-static void r76_guard_close(int fd, rocket_conv2d_int8_chain_rk3576 *c)
+ * stops: the set holds what was actually synced, so an early exit closes exactly that.
+ * Returns 0, or ROCKET_E_DEVICE when any of them could not be flushed. */
+static int r76_guard_close(int fd, rocket_conv2d_int8_chain_rk3576 *c)
 {
     unsigned k;
-    for (k = 0; k < c->n_open; k++) rocket_bo_fini(fd, c->open[k]);
+    int rc = 0;
+    for (k = 0; k < c->n_open; k++)
+        if (rocket_bo_fini(fd, c->open[k]) != 0) rc = ROCKET_E_DEVICE;
     c->n_open = 0;
+    return rc;
+}
+
+/* A guard bracket failed: which surfaces carry the sentinel on the device is unknown, so none
+ * is said to, and the next call stamps them all. Closes what is open. */
+static int r76_guard_fail(int fd, rocket_conv2d_int8_chain_rk3576 *c)
+{
+    unsigned i;
+    (void)r76_guard_close(fd, c);
+    for (i = 0; i < c->n; i++)
+        if (c->layer[i].h) c->layer[i].h->tile[0].stamped = 0;
+    return ROCKET_E_DEVICE;
 }
 
 int rocket_conv2d_int8_chain_run_rk3576(int fd, rocket_conv2d_int8_chain_rk3576 *c,
@@ -5422,15 +5457,17 @@ int rocket_conv2d_int8_chain_run_rk3576(int fd, rocket_conv2d_int8_chain_rk3576 
             nr = r76_guard_ranges(L, c->ext + L->task0, rng);
             opened = nr ? 1 : r76_guard_open(c, surf);
             if (opened) {
-                rocket_bo_prep_ranges(fd, surf, rng, nr, 0);
+                if (rocket_bo_prep_ranges(fd, surf, rng, nr, 0) != 0)
+                    return r76_guard_fail(fd, c);
                 prof.brackets++;
                 prof.guard_bytes += r76_guard_walked(surf, rng, nr);
             }
             r76_stamp_timed(&prof, L, (unsigned char *)surf->ptr, off, c->ext + L->task0,
                             stamp);
-            if (nr) rocket_bo_fini_ranges(fd, surf, rng, nr);
+            if (nr && rocket_bo_fini_ranges(fd, surf, rng, nr) != 0)
+                return r76_guard_fail(fd, c);
         }
-        r76_guard_close(fd, c);
+        if (r76_guard_close(fd, c) != 0) return r76_guard_fail(fd, c);
     }
     R76_ACC(prof, stamp_us, pt);
 
@@ -5507,7 +5544,7 @@ int rocket_conv2d_int8_chain_run_rk3576(int fd, rocket_conv2d_int8_chain_rk3576 
             rocket_bo *surf;
             if (L->h || !rocket_pool_int8_rk3576_lag_observable(L->p)) continue;
             surf = r76_layer_surf(L, &off);
-            rocket_bo_prep(fd, surf, 0, 2000000000ull);
+            if (rocket_bo_prep(fd, surf, 0, 2000000000ull) != 0) return r76_guard_fail(fd, c);
             if (!stamp || r76_all_wrote((const unsigned char *)surf->ptr,
                                         c->ext + L->task0, L->ntask, stamp, &missing)) {
                 if (!rocket_pool_int8_rk3576_lag_check(fd, L->p,
@@ -5562,7 +5599,8 @@ int rocket_conv2d_int8_chain_run_rk3576(int fd, rocket_conv2d_int8_chain_rk3576 
             nr = r76_guard_ranges(L, c->ext + L->task0, rng);
             opened = nr ? 1 : r76_guard_open(c, surf);
             if (opened) {
-                rocket_bo_prep_ranges(fd, surf, rng, nr, 2000000000ull);
+                if (rocket_bo_prep_ranges(fd, surf, rng, nr, 2000000000ull) != 0)
+                    return r76_guard_fail(fd, c);
                 prof.brackets++;
                 prof.guard_bytes += r76_guard_walked(surf, rng, nr);
             }
@@ -5592,9 +5630,10 @@ int rocket_conv2d_int8_chain_run_rk3576(int fd, rocket_conv2d_int8_chain_rk3576 
                     hi->tile[0].stamped = 1;
                 }
             }
-            if (nr) rocket_bo_fini_ranges(fd, surf, rng, nr);
+            if (nr && rocket_bo_fini_ranges(fd, surf, rng, nr) != 0)
+                return r76_guard_fail(fd, c);
         }
-        r76_guard_close(fd, c);
+        if (r76_guard_close(fd, c) != 0) return r76_guard_fail(fd, c);
         R76_ACC(prof, verify_us, pt);
         late = rocket_rk3576_score_retired(entry, jns, bad == c->n);
         if (bad == c->n && !late) { R76_ACC_REDO(prof, rt, redoing); break; }
@@ -5637,15 +5676,17 @@ restamp:
                 nr = r76_guard_ranges(L, c->ext + L->task0, rng);
                 opened = nr ? 1 : r76_guard_open(c, surf);
                 if (opened) {
-                    rocket_bo_prep_ranges(fd, surf, rng, nr, 0);
+                    if (rocket_bo_prep_ranges(fd, surf, rng, nr, 0) != 0)
+                        return r76_guard_fail(fd, c);
                     prof.brackets++;
                     prof.guard_bytes += r76_guard_walked(surf, rng, nr);
                 }
                 r76_stamp_timed(&prof, L, (unsigned char *)surf->ptr, off,
                                 c->ext + L->task0, stamp);
-                if (nr) rocket_bo_fini_ranges(fd, surf, rng, nr);
+                if (nr && rocket_bo_fini_ranges(fd, surf, rng, nr) != 0)
+                    return r76_guard_fail(fd, c);
             }
-            r76_guard_close(fd, c);
+            if (r76_guard_close(fd, c) != 0) return r76_guard_fail(fd, c);
         }
         R76_ACC(prof, stamp_us, pt);
         if (!lag_bad && attempt == attempts) {
@@ -5664,7 +5705,7 @@ restamp:
     {
     size_t loff = 0;
     rocket_bo *lsurf = r76_surf(last, 0, &loff);
-    rocket_bo_prep(fd, lsurf, 0, 2000000000ull);
+    if (rocket_bo_prep(fd, lsurf, 0, 2000000000ull) != 0) return r76_guard_fail(fd, c);
     if (!last->cube_out)
         r76_descatter(last, (const int8_t *)lsurf->ptr + loff, out,
                       last->tile[0].oc0, last->tile[0].tile_oc);
@@ -5685,7 +5726,8 @@ restamp:
             last->tile[0].stamped = 0;
         }
     }
-    rocket_bo_fini(fd, lsurf);
+    if (rocket_bo_fini(fd, lsurf) != 0)
+        last->tile[0].stamped = 0;      /* the output is read; the next call stamps afresh */
     }
     R76_ACC(prof, read_us, pt);
     r76_chain_prof_log(entry, c, &prof);
@@ -5832,7 +5874,7 @@ static int r76_conv_fp16_argb(const char *entry, int fd, const rocket_conv2d_des
     if (prof) { t_alloc += r76_now_us() - pt; pt = r76_now_us(); }
 
     /* CHW in, interleaved out — the packed image the CNA reads. Shared by every tile. */
-    rocket_bo_prep(fd, &b.in, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.in, 1, 0));
     {
         _Float16 *img = (_Float16 *)b.in.ptr;
         unsigned c, y, x;
@@ -5842,14 +5884,14 @@ static int r76_conv_fp16_argb(const char *entry, int fd, const rocket_conv2d_des
                     img[((size_t)y * IW + x) * IC + c] =
                         in[((size_t)c * IH + y) * IW + x];
     }
-    rocket_bo_fini(fd, &b.in);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.in));
 
     /* C gates the BS stage and a float program reads it as fp16, where the integer 1
      * is a denormal that empties the surface. One tile's worth, reused by every tile. */
-    rocket_bo_prep(fd, &b.coeff, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.coeff, 1, 0));
     rc = rocket_rk3576_pack_coeff_prec(b.coeff.ptr, coeff_bytes, NULL, tilepad,
                                        PREC_FP16);
-    rocket_bo_fini(fd, &b.coeff);
+    if (rocket_bo_fini(fd, &b.coeff) != 0 && rc >= 0) { rc = ROCKET_E_DEVICE; goto done; }
     if (rc < 0) { rc = ROCKET_E_SHAPE; goto done; }
     if (prof) { t_pack += r76_now_us() - pt; pt = r76_now_us(); }
 
@@ -5858,9 +5900,9 @@ static int r76_conv_fp16_argb(const char *entry, int fd, const rocket_conv2d_des
     out_h[0] = b.out.handle;
 
     if (stamp) {
-        rocket_bo_prep(fd, &b.out, 1, 0);
+        R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 1, 0));
         memset(b.out.ptr, stamp, surf);
-        rocket_bo_fini(fd, &b.out);
+        R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
     }
     if (prof) { t_stamp += r76_now_us() - pt; pt = r76_now_us(); }
 
@@ -5874,10 +5916,10 @@ static int r76_conv_fp16_argb(const char *entry, int fd, const rocket_conv2d_des
         memset(wtile, 0, tile_elems * sizeof *wtile);
         memcpy(wtile, W + (size_t)oc0 * IC * KH * KW,
                (size_t)n * IC * KH * KW * sizeof *wtile);
-        rocket_bo_prep(fd, &b.w, 1, 0);
+        R76_SYNC(rc, rocket_bo_prep(fd, &b.w, 1, 0));
         rc = rocket_rk3576_argb_fp16_pack_weights(b.w.ptr, w_bytes, wtile, npad, IC,
                                                   KH, KW);
-        rocket_bo_fini(fd, &b.w);
+        if (rocket_bo_fini(fd, &b.w) != 0 && rc >= 0) { rc = ROCKET_E_DEVICE; goto done; }
         if (rc < 0) { rc = ROCKET_E_SHAPE; goto done; }
         if (prof) { t_pack += r76_now_us() - pt; pt = r76_now_us(); }
 
@@ -5957,7 +5999,7 @@ static int r76_conv_fp16_argb(const char *entry, int fd, const rocket_conv2d_des
         if (prof) { t_sub += r76_now_us() - pt; pt = r76_now_us(); }
     }
 
-    rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
     rc = f32 ? rocket_rk3576_f32_cube_accumulate(acc, b.out.ptr, surf, OC, oh, ow)
              : rocket_rk3576_fp16_accumulate(acc, b.out.ptr, surf, OC, oh, ow);
     rocket_bo_fini(fd, &b.out);
@@ -6167,7 +6209,7 @@ int rocket_conv2d_fp16_rk3576(int fd, const rocket_conv2d_desc *d,
 
     /* The feature cube is shared: at an 8-channel atom its channel groups are contiguous
      * planes, so slice s is the same BO at input_iova + feature_off. */
-    rocket_bo_prep(fd, &b.in, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.in, 1, 0));
     memset(b.in.ptr, 0, in_bytes);
     {
         _Float16 *cube = (_Float16 *)b.in.ptr;
@@ -6179,18 +6221,18 @@ int rocket_conv2d_fp16_rk3576(int fd, const rocket_conv2d_desc *d,
             for (p = 0; p < px; p++) dst[p * C2F] = src[p];
         }
     }
-    rocket_bo_fini(fd, &b.in);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.in));
 
     /* The coefficient buffer is shared and carries no bias, but its C multiplier still
      * gates the BS stage — and a FLOAT program reads C as fp16, where the integer 1 is
      * the denormal 6e-8 and underflows the whole surface to empty. */
-    rocket_bo_prep(fd, &b.coeff, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.coeff, 1, 0));
     if (rocket_rk3576_pack_coeff_prec(b.coeff.ptr, coeff_bytes, NULL, ocpad,
                                       PREC_FP16) < 0) {
         rocket_bo_fini(fd, &b.coeff);
         rc = ROCKET_E_SHAPE; goto done;
     }
-    rocket_bo_fini(fd, &b.coeff);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.coeff));
 
     in_h[0] = b.in.handle; in_h[1] = b.w.handle;
     in_h[2] = b.coeff.handle; in_h[3] = b.rc.handle;
@@ -6210,9 +6252,9 @@ int rocket_conv2d_fp16_rk3576(int fd, const rocket_conv2d_desc *d,
          * back between slices. */
         t0 = prof.on ? r76_now_us() : 0;
         if (stamp) {
-            rocket_bo_prep(fd, &b.out, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 1, 0));
             memset(b.out.ptr, stamp, surf);
-            rocket_bo_fini(fd, &b.out);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
         }
         if (prof.on) prof.stamp_us += r76_now_us() - t0;
 
@@ -6223,14 +6265,14 @@ int rocket_conv2d_fp16_rk3576(int fd, const rocket_conv2d_desc *d,
             /* This tile's channels, renumbered from zero: its own whole convolution, its
              * cube at the weight base, where the rule counts the phase from. */
             t0 = prof.on ? r76_now_us() : 0;
-            rocket_bo_prep(fd, &b.w, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.w, 1, 0));
             if (rocket_rk3576_fp16_pack_slice_weights(b.w.ptr, w_bytes,
                                                       W + (size_t)oc0 * IC * KH * KW, n, IC,
                                                       KH, KW, &slices[s]) < 0) {
                 rocket_bo_fini(fd, &b.w);
                 rc = ROCKET_E_SHAPE; goto done;
             }
-            rocket_bo_fini(fd, &b.w);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.w));
             if (prof.on) prof.pack_us += r76_now_us() - t0;
 
             p.ic          = slices[s].ic;
@@ -6264,7 +6306,7 @@ int rocket_conv2d_fp16_rk3576(int fd, const rocket_conv2d_desc *d,
         }
 
         t0 = prof.on ? r76_now_us() : 0;
-        rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+        R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
         if ((f32 ? rocket_rk3576_f32_cube_accumulate(acc, b.out.ptr, surf, OC, oh, ow)
                  : rocket_rk3576_fp16_accumulate(acc, b.out.ptr, surf, OC, oh, ow)) < 0) {
             rocket_bo_fini(fd, &b.out);

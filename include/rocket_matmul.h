@@ -38,7 +38,9 @@ typedef ROCKET_FLOAT16_T _Float16;
  * `M` = 1. A single-vector caller of those entries must pad `M` to 4.
  *
  * Every matmul entry refuses a NULL operand and a dimension below 1 before it reads an
- * operand. A matmul returns a negative value and a pack returns NULL.
+ * operand. A matmul returns a negative value and a pack returns NULL. No entry submits a job
+ * after a cache sync on one of the job's BOs has failed. It returns `ROCKET_E_DEVICE` or the
+ * seam's errno instead (`tests/sync_fault_gate.c`).
  */
 
 /* Computes the fp16 tiling plan for `M`, `K` and `N` without touching the hardware. It

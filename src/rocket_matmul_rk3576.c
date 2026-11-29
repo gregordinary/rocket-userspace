@@ -698,7 +698,7 @@ int rocket_rk3576_wbo_create(int fd, int K, int N, const int8_t *B,
     w = calloc(1, sizeof *w);
     if (!w) return ROCKET_E_NOMEM;
     if (rocket_bo_alloc32(fd, bytes, &w->bo) < 0) { free(w); return ROCKET_E_NOMEM; }
-    rocket_bo_prep(fd, &w->bo, 1, 0);
+    if (rocket_bo_prep(fd, &w->bo, 1, 0) != 0) goto sync_failed;
     /* The same blocked copy the per-call path uses, over the whole N. K and N are
      * multiples of 32, so every 1024-byte (n-group, k-group) block is fully written
      * and no memset is needed. */
@@ -712,10 +712,15 @@ int rocket_rk3576_wbo_create(int fd, int K, int N, const int8_t *B,
                 memcpy(dst + (size_t)k1 * 1024u, src + (size_t)k1 * 32u, 32);
         }
     }
-    rocket_bo_fini(fd, &w->bo);
+    if (rocket_bo_fini(fd, &w->bo) != 0) goto sync_failed;
     w->K = K; w->N = N;
     *out = w;
     return ROCKET_OK;
+
+sync_failed:                        /* logged; the device must not read this weight */
+    rocket_bo_free(fd, &w->bo);
+    free(w);
+    return ROCKET_E_DEVICE;
 }
 
 void rocket_rk3576_wbo_free(int fd, struct rocket_rk3576_wbo *w)
@@ -1056,7 +1061,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
     if (r76_bo_get(fd, in_bytes, &b.in) < 0) { rc = ROCKET_E_NOMEM; goto done; }
     PROF_ADD(alloc, pt0);
     pt0 = PROF_T0();
-    rocket_bo_prep(fd, &b.in, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.in, 1, 0));
     memset(b.in.ptr, 0, in_bytes);
     {
         size_t plane = (size_t)ih * iw * C2;
@@ -1069,7 +1074,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
                 memcpy(dst + (size_t)k1 * plane, src + (size_t)k1 * C2, C2);
         }
     }
-    rocket_bo_fini(fd, &b.in);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.in));
     PROF_ADD(packA, pt0);
 
     pt0 = PROF_T0();
@@ -1114,7 +1119,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
          * it. */
         if (!wbo) {
             pt0 = PROF_T0();
-            rocket_bo_prep(fd, &b.w, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.w, 1, 0));
             memset(b.w.ptr, 0, w_bytes);
             /* BLOCKED, NOT PER ELEMENT — and this is the one that mattered. At kh=kw=1
              * conv_weight_index_int8() reduces to (n/32)*nK1*1024 + (k/32)*1024 + (n%32)*32 +
@@ -1134,7 +1139,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
                         memcpy(dst + (size_t)k1 * 1024u, src + (size_t)k1 * 32u, 32);
                 }
             }
-            rocket_bo_fini(fd, &b.w);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.w));
             PROF_ADD(packB, pt0);
         }
 
@@ -1172,7 +1177,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
             if (worst_rel_err && pp.max_rel_err > *worst_rel_err)
                 *worst_rel_err = pp.max_rel_err;
         }
-        rocket_bo_prep(fd, &b.coeff, 1, 0);
+        R76_SYNC(rc, rocket_bo_prep(fd, &b.coeff, 1, 0));
         if (cmul)
             rocket_rk3576_pack_coeff_perc(b.coeff.ptr, coeff_bytes, tile_bias, nreg,
                                           NULL, cmul, 1);
@@ -1186,7 +1191,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
             rocket_bo_fini(fd, &b.coeff);
             rc = ROCKET_E_SHAPE; goto done;
         }
-        rocket_bo_fini(fd, &b.coeff);
+        R76_SYNC(rc, rocket_bo_fini(fd, &b.coeff));
         PROF_ADD(coeff, pt0);
 
         p.ic = (uint16_t)K;    p.ih = (uint16_t)ih; p.iw = (uint16_t)iw;
@@ -1252,9 +1257,9 @@ static int r76_mm_int8(int fd, int M, int K, int N,
          * line is left to race the DPU's DMA. */
         if (blank) {
             pt0 = PROF_T0();
-            rocket_bo_prep(fd, &b.out, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 1, 0));
             memset(b.out.ptr, blank, obytes);
-            rocket_bo_fini(fd, &b.out);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
             PROF_ADD(stamp, pt0);
         }
 
@@ -1282,9 +1287,9 @@ static int r76_mm_int8(int fd, int M, int K, int N,
                 pr.submits++;
                 if (tattempt) pr.redos++;
                 pt0 = PROF_T0();
-                rocket_bo_prep(fd, &b.rc, 1, 0);
+                R76_SYNC(rc, rocket_bo_prep(fd, &b.rc, 1, 0));
                 memcpy(b.rc.ptr, ops, q.task_count * sizeof(uint64_t));
-                rocket_bo_fini(fd, &b.rc);
+                R76_SYNC(rc, rocket_bo_fini(fd, &b.rc));
                 tjob = rocket_rk3576_job_clock();
                 if (rocket_submit_matmul(fd, &b.rc, q.task_count, in_h, 4, out_h, 1, 4000) != 0) {
                     rc = ROCKET_E_DEVICE; goto done;
@@ -1308,7 +1313,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
                      * so a redo that writes nothing cannot pass on this attempt's bytes. */
                     retired = rocket_rk3576_score_retired("rk3576 matmul", jns, twrote);
                     if (retired && twrote) memset(sp, blank, tb);
-                    rocket_bo_fini(fd, &b.out);
+                    R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
                     PROF_ADD(stamp, pt0);
                     if (twrote && !retired) { task_ok = 1; break; }
                     /* Written in part and retired: the stall past a fixed channel, which a
@@ -1356,7 +1361,7 @@ static int r76_mm_int8(int fd, int M, int K, int N,
 
         /* De-scatter this tile's channels straight into the caller's row-major C. */
         pt0 = PROF_T0();
-        rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+        R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
         /* BLOCKED, NOT PER ELEMENT, the same way round: y*iw + x IS m, so the source
          * index is (n/16)*surf_elems*16 + 16*m + (n%16) and sixteen consecutive output
          * channels are sixteen consecutive bytes at both ends. */
@@ -2284,7 +2289,7 @@ static int r76_i32_dense(int fd, int M, int K, int N, const int8_t *A, const int
         rocket_bo_alloc32(fd, in_slot * nslices, &b.in) < 0) {
         rc = ROCKET_E_NOMEM; goto done;
     }
-    rocket_bo_prep(fd, &b.in, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.in, 1, 0));
     memset(b.in.ptr, 0, in_slot * nslices);
     for (k0 = 0; k0 < (unsigned)K; k0 += ks) {
         unsigned kslice = (unsigned)K - k0 < ks ? (unsigned)K - k0 : ks, k;
@@ -2295,7 +2300,7 @@ static int r76_i32_dense(int fd, int M, int K, int N, const int8_t *A, const int
                 slot[feature_index((int)kslice, (int)ih, (int)iw, C2, (int)k + 1,
                                   m / (int)iw + 1, m % (int)iw + 1)] = A[(size_t)m * K + k0 + k];
     }
-    rocket_bo_fini(fd, &b.in);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.in));
 
     for (k0 = 0; k0 < (unsigned)K; k0 += ks) {
         unsigned kslice = (unsigned)K - k0 < ks ? (unsigned)K - k0 : ks;
@@ -2338,21 +2343,21 @@ static int r76_i32_dense(int fd, int M, int K, int N, const int8_t *A, const int
                 rocket_bo_alloc32(fd, guard_off + 4096u, &b.out) < 0) {
                 rc = ROCKET_E_NOMEM; goto done;
             }
-            rocket_bo_prep(fd, &b.w, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.w, 1, 0));
             memset(b.w.ptr, 0, w_bytes);
             for (n = 0; n < tile_n; n++)
                 for (k = 0; k < kslice; k++)
                     ((int8_t *)b.w.ptr)[conv_weight_index_int8((int)oc_prog, (int)kslice, 1, 1,
                                                          (int)n + 1, (int)k + 1, 1, 1)] =
                         B[(size_t)(n0 + n) * K + k0 + k];
-            rocket_bo_fini(fd, &b.w);
-            rocket_bo_prep(fd, &b.coeff, 1, 0);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.w));
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.coeff, 1, 0));
             rocket_rk3576_pack_coeff(b.coeff.ptr, coeff_bytes, NULL, oc_prog);
-            rocket_bo_fini(fd, &b.coeff);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.coeff));
             if (blank) {
-                rocket_bo_prep(fd, &b.out, 1, 0);
+                R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 1, 0));
                 memset(b.out.ptr, blank, surf_bytes);
-                rocket_bo_fini(fd, &b.out);
+                R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
             }
 
             p.ic = (uint16_t)kslice; p.oc = (uint16_t)oc_prog;
@@ -2385,9 +2390,9 @@ static int r76_i32_dense(int fd, int M, int K, int N, const int8_t *A, const int
                     if (gen_conv2d_int8_rk3576_i32out_dense(&q) != 0) {
                         rc = ROCKET_E_SHAPE; goto done;
                     }
-                    rocket_bo_prep(fd, &b.rc, 1, 0);
+                    R76_SYNC(rc, rocket_bo_prep(fd, &b.rc, 1, 0));
                     memcpy(b.rc.ptr, ops, q.task_count * sizeof(uint64_t));
-                    rocket_bo_fini(fd, &b.rc);
+                    R76_SYNC(rc, rocket_bo_fini(fd, &b.rc));
                     tjob = rocket_rk3576_job_clock();
                     submits++;
                     if (rocket_submit_matmul(fd, &b.rc, q.task_count, in_h, 4, out_h, 1,
@@ -2431,7 +2436,7 @@ static int r76_i32_dense(int fd, int M, int K, int N, const int8_t *A, const int
             }
             r76_i32_stats.submits = submits;
 
-            rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
             {
                 const unsigned char *guard = (const unsigned char *)b.out.ptr + guard_off;
                 const int32_t *o32 = (const int32_t *)b.out.ptr;
@@ -2578,7 +2583,7 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
         }
     }
 
-    rocket_bo_prep(fd, &b.in, 1, 0);
+    R76_SYNC(rc, rocket_bo_prep(fd, &b.in, 1, 0));
     memset(b.in.ptr, 0, in_slot * nslices);
     for (k0 = 0; k0 < (unsigned)K; k0 += ks) {
         unsigned kslice = (unsigned)K - k0 < ks ? (unsigned)K - k0 : ks;
@@ -2592,7 +2597,7 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
                     A[(size_t)m * K + k0 + k];
         }
     }
-    rocket_bo_fini(fd, &b.in);
+    R76_SYNC(rc, rocket_bo_fini(fd, &b.in));
 
     for (k0 = 0; k0 < (unsigned)K; k0 += ks) {
         unsigned kslice = (unsigned)K - k0 < ks ? (unsigned)K - k0 : ks;
@@ -2752,7 +2757,7 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
 
             /* The scatter: real channel n lives at programmed channel 32*(n/8)+n%8,
              * which is a slot the 32-bit writer delivers. Everything else stays zero. */
-            rocket_bo_prep(fd, &b.w, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.w, 1, 0));
             memset(b.w.ptr, 0, w_bytes);
             for (n = 0; n < tile_n; n++)
                 for (k = 0; k < kslice; k++)
@@ -2760,15 +2765,15 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
                                                          (int)r76_i32_prog_oc(n, mult) + 1,
                                                          (int)k + 1, 1, 1)] =
                         B[(size_t)(n0 + n) * K + k0 + k];
-            rocket_bo_fini(fd, &b.w);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.w));
 
             /* No bias on the device here: a K split would add it once per slice. The C
              * term still has to be there — it gates the BS stage, and a zeroed
              * coefficient buffer returns a full but empty surface — which is what
              * pack_coeff writes for a NULL bias array. */
-            rocket_bo_prep(fd, &b.coeff, 1, 0);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.coeff, 1, 0));
             rocket_rk3576_pack_coeff(b.coeff.ptr, coeff_bytes, NULL, oc_prog);
-            rocket_bo_fini(fd, &b.coeff);
+            R76_SYNC(rc, rocket_bo_fini(fd, &b.coeff));
 
             p.ic = (uint16_t)kslice; p.ih = (uint16_t)ih; p.iw = (uint16_t)iw;
             p.oc = (uint16_t)oc_prog; p.oh = (uint16_t)ih; p.ow = (uint16_t)iw;
@@ -2796,9 +2801,9 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
             /* Stamp the surface, but not the band past it — the band staying zero is the
              * overrun check, and it has to keep meaning that. */
             if (blank) {
-                rocket_bo_prep(fd, &b.out, 1, 0);
+                R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 1, 0));
                 memset(b.out.ptr, blank, surf_bytes);
-                rocket_bo_fini(fd, &b.out);
+                R76_SYNC(rc, rocket_bo_fini(fd, &b.out));
                 /* The stamp is only evidence if it reaches DDR. Reading an atom back as
                  * ZERO rather than as the sentinel says the writer emitted it with the
                  * wrong data — but only once the sentinel is known to have landed, since
@@ -2910,9 +2915,9 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
                  * 30 at no idle against 6 in 30 at 800 ms. [HW sweep, H96 MAX M9] */
                 if (submits++) rocket_rk3576_power_idle();
                 r76_i32_stats.submits = submits;
-                rocket_bo_prep(fd, &b.rc, 1, 0);
+                R76_SYNC(rc, rocket_bo_prep(fd, &b.rc, 1, 0));
                 memcpy(b.rc.ptr, ops, q.task_count * sizeof(uint64_t));
-                rocket_bo_fini(fd, &b.rc);
+                R76_SYNC(rc, rocket_bo_fini(fd, &b.rc));
                 tjob = rocket_rk3576_job_clock();
                 /* The 32-bit writers raise no DPU completion: without the hint each job
                  * waits out the driver's 125 ms backstop and is logged retired, 5 of 5
@@ -3108,7 +3113,7 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
              * CALLS, which the inter-submit idle above cannot see: the last i32out job
              * of a previous matmul poisons the first submit of this one. A surface that
              * is legitimately all zero costs one wasted retry and stays correct. */
-            rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
             wrote = 0;
             {
                 const unsigned char *sp = (const unsigned char *)b.out.ptr;
@@ -3125,7 +3130,7 @@ int rocket_matmul_int8_rk3576_i32(int fd, int M, int K, int N,
             }
           }
 
-            rocket_bo_prep(fd, &b.out, 0, 2000000000ull);
+            R76_SYNC(rc, rocket_bo_prep(fd, &b.out, 0, 2000000000ull));
             {
                 const unsigned char *guard = (const unsigned char *)b.out.ptr + guard_off;
                 size_t g;
@@ -3330,10 +3335,16 @@ int rocket_rk3576_wbo_fp16_create(int fd, int K, int N, const _Float16 *B,
         rocket_rk3576_wbo_fp16_free(fd, h);
         return ROCKET_E_NOMEM;
     }
-    rocket_bo_prep(fd, &h->w, 1, 0);
+    if (rocket_bo_prep(fd, &h->w, 1, 0) != 0) {
+        rocket_rk3576_wbo_fp16_free(fd, h);
+        return ROCKET_E_DEVICE;
+    }
     rc = rocket_rk3576_mm_fp16_pack_weights(h->w.ptr, h->w.size, (const uint16_t *)B,
                                             (unsigned)K, (unsigned)N);
-    rocket_bo_fini(fd, &h->w);
+    if (rocket_bo_fini(fd, &h->w) != 0) {
+        rocket_rk3576_wbo_fp16_free(fd, h);
+        return ROCKET_E_DEVICE;
+    }
     if (rc) { rocket_rk3576_wbo_fp16_free(fd, h); return ROCKET_E_SHAPE; }
     h->K = K; h->N = N;
     *out = h;
@@ -3463,23 +3474,23 @@ static int r76_mm_fp16(int fd, int M, int K, int N, const _Float16 *A,
         }
         PROF_ADD(alloc, pt0);
         pt0 = PROF_T0();
-        rocket_bo_prep(fd, &w, 1, 0);
-        ret = rocket_rk3576_mm_fp16_pack_weights(w.ptr, w.size, (const uint16_t *)B,
-                                                 (unsigned)K, (unsigned)N);
-        rocket_bo_fini(fd, &w);
+        R76_SYNC(ret, rocket_bo_prep(fd, &w, 1, 0));
+        const int prc = rocket_rk3576_mm_fp16_pack_weights(w.ptr, w.size, (const uint16_t *)B,
+                                                           (unsigned)K, (unsigned)N);
+        R76_SYNC(ret, rocket_bo_fini(fd, &w));
         PROF_ADD(packB, pt0);
-        if (ret) { ret = ROCKET_E_SHAPE; goto done; }
+        if (prc) { ret = ROCKET_E_SHAPE; goto done; }
     }
 
     pt0 = PROF_T0();
-    rocket_bo_prep(fd, &in, 1, 0);
+    R76_SYNC(ret, rocket_bo_prep(fd, &in, 1, 0));
     memcpy(in.ptr, A, (size_t)M * K * 2);
     memset((unsigned char *)in.ptr + (size_t)M * K * 2, 0, ib - (size_t)M * K * 2);
-    rocket_bo_fini(fd, &in);
+    R76_SYNC(ret, rocket_bo_fini(fd, &in));
     PROF_ADD(packA, pt0);
 
     pt0 = PROF_T0();
-    rocket_bo_prep(fd, &rc, 1, 0);
+    R76_SYNC(ret, rocket_bo_prep(fd, &rc, 1, 0));
     for (t = 0; t < ntask; t++) {
         unsigned r0 = t * mt, rows = (unsigned)M - r0 < mt ? (unsigned)M - r0 : mt;
         uint64_t *slot = (uint64_t *)rc.ptr + (size_t)t * RK3576_MM_FP16_OPS;
@@ -3495,7 +3506,7 @@ static int r76_mm_fp16(int fd, int M, int K, int N, const _Float16 *A,
                                   (uint64_t)t * RK3576_MM_FP16_OPS * sizeof(uint64_t));
         td[t].regcmd_count = RK3576_MM_FP16_OPS;
     }
-    rocket_bo_fini(fd, &rc);
+    R76_SYNC(ret, rocket_bo_fini(fd, &rc));
     PROF_ADD(gen, pt0);
     in_h[0] = in.handle; in_h[1] = wp->handle; in_h[2] = rc.handle;
     out_h[0] = out.handle;
@@ -3510,9 +3521,9 @@ static int r76_mm_fp16(int fd, int M, int K, int N, const _Float16 *A,
         atomic_store_explicit(&g_r76_mmf16_attempts, attempt + 1, memory_order_relaxed);
         if (blank) {
             pt0 = PROF_T0();
-            rocket_bo_prep(fd, &out, 1, 0);
+            R76_SYNC(ret, rocket_bo_prep(fd, &out, 1, 0));
             memset(out.ptr, blank, oelems * 4);
-            rocket_bo_fini(fd, &out);
+            R76_SYNC(ret, rocket_bo_fini(fd, &out));
             PROF_ADD(stamp, pt0);
         }
         pt0 = PROF_T0();

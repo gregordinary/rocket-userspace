@@ -127,9 +127,11 @@ static int bfs_bos_alloc(int fd, const bfs_plan *pl, bfs_bos *b)
     /* Prezero the input/weight BOs ONCE so the per-call pack writes only live tile
      * lanes (the padding stays zero across calls — same trick as mm_bos_alloc). */
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) { ret = -1; goto fail; }
-    memset(b->in_all.ptr, 0, b->in_all.size); rocket_bo_fini(fd, &b->in_all);
+    memset(b->in_all.ptr, 0, b->in_all.size);
+    if (rocket_bo_fini(fd, &b->in_all) != 0) { ret = -1; goto fail; }
     if (rocket_bo_prep(fd, &b->wt_all, 1, 0) != 0) { ret = -1; goto fail; }
-    memset(b->wt_all.ptr, 0, b->wt_all.size); rocket_bo_fini(fd, &b->wt_all);
+    memset(b->wt_all.ptr, 0, b->wt_all.size);
+    if (rocket_bo_fini(fd, &b->wt_all) != 0) { ret = -1; goto fail; }
     b->prezeroed = 1;
 
     b->tasks  = malloc(BFS_BATCH * sizeof(*b->tasks));
@@ -170,8 +172,7 @@ static int bfs_load_A(int fd, const bfs_plan *pl, bfs_bos *b, const uint16_t *pa
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) return -1;
     memcpy(b->in_all.ptr, packed,
            (size_t)pl->nMt * pl->nKt * pl->in_slot * sizeof(uint16_t));
-    rocket_bo_fini(fd, &b->in_all);
-    return 0;
+    return rocket_bo_fini(fd, &b->in_all) == 0 ? 0 : -1;
 }
 
 /* Pack A[M,K] directly into this worker's resident in_all BO (per-worker fallback when
@@ -181,8 +182,7 @@ static int bfs_pack_A(int fd, const bfs_plan *pl, bfs_bos *b, const float *A)
     if (rocket_bo_prep(fd, &b->in_all, 1, 0) != 0) return -1;
     if (!b->prezeroed) memset(b->in_all.ptr, 0, b->in_all.size);
     bfs_scatter_A(pl, (uint16_t *)b->in_all.ptr, A);
-    rocket_bo_fini(fd, &b->in_all);
-    return 0;
+    return rocket_bo_fini(fd, &b->in_all) == 0 ? 0 : -1;
 }
 
 /* Pack this worker's weight slice Bslice[N,K] (row-major, N==pl->N) into wt_all. */
@@ -199,8 +199,7 @@ static int bfs_pack_B(int fd, const bfs_plan *pl, bfs_bos *b, const float *Bslic
                           slot, Bslice, pl->K, n0, k0, Ntile, Ktile, f32_to_bf16);
         }
     }
-    rocket_bo_fini(fd, &b->wt_all);
-    return 0;
+    return rocket_bo_fini(fd, &b->wt_all) == 0 ? 0 : -1;
 }
 
 /* Batched tile compute over already-packed in_all/wt_all: host double K-accum into
@@ -225,7 +224,7 @@ static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *C, size_t 
             for (int ki = 0; ki < pl->nKt; ki++) {
                 int k0 = ki * pl->Kt, Ktile = (pl->K - k0 < pl->Kt) ? (pl->K - k0) : pl->Kt;
 
-                if (nb == 0) rocket_bo_prep(fd, &b->regcmd, 1, 0);
+                if (nb == 0 && rocket_bo_prep(fd, &b->regcmd, 1, 0) != 0) return ROCKET_E_DEVICE;
 
                 size_t out_off = (size_t)nb * pl->out_slot;
                 gemm_params_t p = {
@@ -251,9 +250,10 @@ static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *C, size_t 
                 nb++; done++;
 
                 if (nb == BFS_BATCH || done == total) {
-                    rocket_bo_fini(fd, &b->regcmd);
-                    rocket_bo_prep(fd, &b->out_all, 1, 0);
-                    rocket_bo_fini(fd, &b->out_all);
+                    if (rocket_bo_fini(fd, &b->regcmd) != 0 ||
+                        rocket_bo_prep(fd, &b->out_all, 1, 0) != 0 ||
+                        rocket_bo_fini(fd, &b->out_all) != 0)
+                        return ROCKET_E_DEVICE;
 
                     uint32_t in_h[]  = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle };
                     uint32_t out_h[] = { b->out_all.handle };
