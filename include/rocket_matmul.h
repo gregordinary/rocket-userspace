@@ -725,7 +725,8 @@ int rocket_matmul_int4(int fd, int M, int K, int N,
 
 /* Computes the int4 matmul with an explicit cap on `Kt` against int16 saturation. A
  * `kt_cap` > 0 caps the K tile (rounded to a multiple of 32) so that a [-8,7] partial
- * (|.|<=64*Kt) cannot overflow the int16 output. `kt_cap`=0 is `rocket_matmul_int4` (no
+ * (|.|<=64*Kt) cannot overflow the int16 output. The cap holds at every `M`, the padded
+ * `M` = 1 included. `kt_cap`=0 is `rocket_matmul_int4` (no
  * cap). In-model callers pass `kt_cap`=480. */
 int rocket_matmul_int4_ex(int fd, int M, int K, int N,
                           const int8_t *A, const int8_t *B, int32_t *C, int kt_cap);
@@ -737,8 +738,9 @@ int rocket_matmul_int4_ex(int fd, int M, int K, int N,
  * `A` and `B` are int4 in [-7,7] that the caller has already quantized. `a_scale` is
  * [M*nG] and `b_scale` is [N*nG] (nG = K/group), the per-group quant scales.
  *
- * The K tile is forced to `group` (one tile is one quant group), so a separate dequant
- * scale applies per K slice. This brings W4 quality toward int8 fidelity, the GPTQ and
+ * Each K tile lies inside one quant group, so a separate dequant scale applies per K slice.
+ * The tile is the whole group wherever that fits the CBUF, which is at every tile size the
+ * planner chooses on its own. This brings W4 quality toward int8 fidelity, the GPTQ and
  * AWQ regime. `group` must divide `K`, be a multiple of 32 and keep 49*group < 32767 (int16
  * saturation), and `M` must satisfy `M%4`. Returns 0, or a negative value for an
  * unsupported shape. */
@@ -1105,7 +1107,7 @@ int rocket_matmul_int4_prepacked(rocket_i4_ctx *ctx, int M, int K, int N,
 
 /* Computes the group-wise resident int4 matmul, the resident sibling of
  * `rocket_matmul_int4_groupwise` and the in-model W4A4 path. Pack the weight once with
- * `rocket_i4_weights_pack_gw` (K tile forced to `group`, `group%32`, `K%group`,
+ * `rocket_i4_weights_pack_gw` (a K tile lies inside one `group`, `group%32`, `K%group`,
  * `49*group<32767`). Each call then quantizes only `A` and returns the fp32 dequantized
  * result `Cf[M,N] = sum_g a_scale[m,g]*b_scale[n,g]* (int4 partial of K-group g)`.
  * `a_scale` is [M*nG] and `b_scale` is [N*nG] (nG = K/group), the per-row and per-channel

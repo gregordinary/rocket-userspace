@@ -29,6 +29,7 @@
 #include "rocket_hw_profile.h"
 #include "npu_matmul.h"
 #include "rocket_matmul.h"
+#include "rocket_matmul_internal.h"   /* the group-wise tiling */
 #include "rocket_cube.h"       /* the NPU cube index math + blocked moves */
 #include "rocket_affinity.h"
 #include "rocket_fanout.h"
@@ -48,6 +49,7 @@
 typedef struct {
     int n0, nsub;
     int Mt, Kt, Nt, nMt, nNt, nKt;
+    int kt_per_group;                        /* K-tiles inside one quant group (group-wise; 0 else) */
     size_t in_slot, wt_slot, out_slot;       /* in/wt nibbles, out int16 elems */
     rocket_bo guard, regcmd, in_all, out_all;
     rocket_task_desc *tasks;
@@ -146,11 +148,16 @@ static int rk4_worker_alloc(int fd, rk4_worker *w, int M, int tileM, int K, int 
      * M-INDEPENDENT. A weight packed at one M is then valid to compute against at ANY
      * other M, killing the short-prompt re-pack stall (warmup M=512 → small-M prefill
      * re-packed the whole model). The actual M sets only nMt and the host/BO sizing. */
-    if (rocket_matmul_plan_int4(tileM, K, nsub, &w->Mt, &w->Kt, &w->Nt) < 0) {
-        ROCKET_LOGE("rk4_worker_alloc: unsupported slice tileM=%d K=%d N=%d\n", tileM, K, nsub);
+    /* Group-wise plans K inside one quant group (int16-saturation-safe too): one K-tile is
+     * one group wherever that fits the CBUF. */
+    int rc = group > 0 ? mm_plan_int4_gw(tileM, K, nsub, group, &w->Mt, &w->Kt, &w->Nt)
+                       : rocket_matmul_plan_int4(tileM, K, nsub, &w->Mt, &w->Kt, &w->Nt);
+    if (rc < 0) {
+        ROCKET_LOGE("rk4_worker_alloc: unsupported slice tileM=%d K=%d N=%d group=%d\n",
+                tileM, K, nsub, group);
         return -1;
     }
-    if (group > 0) w->Kt = group;   /* one K-tile == one quant group (also int16-saturation-safe) */
+    w->kt_per_group = group > 0 ? group / w->Kt : 0;
     w->nMt = (M + w->Mt - 1) / w->Mt;
     w->nNt = (nsub + w->Nt - 1) / w->Nt;
     w->nKt = (K + w->Kt - 1) / w->Kt;
@@ -539,7 +546,7 @@ static void *rk4_thread_gw(void *a) {
     rk4_worker *w = t->ww;
     int fd = t->fd, M = t->M, K = t->K, nsub = w->nsub, group = t->group;
     int Mt = w->Mt, Kt = w->Kt, Nt = w->Nt, nMt = w->nMt, nNt = w->nNt, nKt = w->nKt;
-    int nG = K / group;                          /* == nKt (one tile == one group) */
+    int nG = K / group;                          /* quant groups along K */
     t->ret = 0;
 
     /* pack A[M,K] -> (group/32,M,32) int4 nibble feature cube (Kt=group tiling) */
@@ -594,7 +601,7 @@ static void *rk4_thread_gw(void *a) {
                     t->ret = -1; return NULL;
                 }
                 w->bm0[nb] = m0; w->bn0[nb] = n0; w->bMtile[nb] = Mtile; w->bNtile[nb] = Ntile;
-                w->bki[nb] = ki; w->boff[nb] = out_off;
+                w->bki[nb] = ki / w->kt_per_group; w->boff[nb] = out_off;
                 nb++; done_tiles++;
                 if (nb == I4_BATCH || done_tiles == total) {
                     /* Seal the chain then flush regcmd + ready output before submit. */

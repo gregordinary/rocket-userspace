@@ -352,19 +352,18 @@ static int reuse_mode_plan(const mm_plan *pl, int chained)
     return (m == 1 && mm_plan_streams(pl)) ? 0 : m;
 }
 
-/* Shared M==1 GEMV shim for the six dtype one-shot paths. The planners take M in
+/* Shared M==1 GEMV shim for the dtype one-shot paths. The planners take M in
  * multiples of 4 rows (see mm_plan_geom), so pad the single input row to a
  * height-4 tile, run the dtype's matmul at M=4, and copy back row 0. AT/CT are the
- * A/C element types and MM the dtype's matmul entry; the macro expands to the
- * per-dtype idiom VERBATIM (calloc'd 4xK in / 4xN out, the M=4 call, the row-0
- * copy, free, and an early return from the caller) so each path stays byte-exact.
- * One place to fix now instead of six. */
-#define MM_PAD_M1(fd, K, N, A, B, C, AT, CT, MM) do {              \
+ * A/C element types, and CALL is the M=4 call, written over the padded operands Ap_ and
+ * Cp_ so that an entry with arguments of its own passes them on. The macro returns from
+ * the caller. */
+#define MM_PAD_M1(K, N, A, C, AT, CT, CALL) do {                   \
     AT *Ap_ = calloc((size_t)4 * (K), sizeof(AT));                 \
     CT *Cp_ = calloc((size_t)4 * (N), sizeof(CT));                 \
     if (!Ap_ || !Cp_) { free(Ap_); free(Cp_); return -1; }         \
     memcpy(Ap_, (A), (size_t)(K) * sizeof(AT));                    \
-    int r_ = MM((fd), 4, (K), (N), Ap_, (B), Cp_);                 \
+    int r_ = (CALL);                                               \
     if (!r_) memcpy((C), Cp_, (size_t)(N) * sizeof(CT));           \
     free(Ap_); free(Cp_);                                          \
     return r_;                                                     \
@@ -655,6 +654,8 @@ static const struct mm_geom mm_geom_int8_gw = {
     "int8 group-wise", 1, 1, 32, 32, 16384, 1, MM_GEOM_PICK_NT | MM_GEOM_GROUPED, 4, 1 };
 static const struct mm_geom mm_geom_int4 = {
     "int4", 1, 2, 64, 32, 16384, 0, 0, 4, 0 };
+static const struct mm_geom mm_geom_int4_gw = {
+    "int4 group-wise", 1, 2, 64, 32, 16384, 0, MM_GEOM_GROUPED, 4, 0 };
 static const struct mm_geom mm_geom_int16 = {
     /* bf16 shares this: identical 2-byte-in / 4-byte-out geometry and alignment. */
     "int16", 2, 1, 16, 32, 16384, 0, 0, 4, 0 };
@@ -2496,7 +2497,7 @@ int rocket_matmul_fp16(int fd, int M, int K, int N,
      * reaches here at M<4 (ROCKET_MIN_M=4 routes GEMV to the CPU); the
      * multicore/streaming/prepacked paths do NOT pad and reject M==1. */
     if (M == 1)
-        MM_PAD_M1(fd, K, N, A, B, C, _Float16, _Float16, rocket_matmul_fp16);
+        MM_PAD_M1(K, N, A, C, _Float16, _Float16, rocket_matmul_fp16(fd, 4, K, N, Ap_, B, Cp_));
     mm_plan pl;
     if (mm_plan_init(&pl, M, K, N) < 0) {
         ROCKET_LOGE("rocket_matmul: unsupported shape M=%d K=%d N=%d\n", M, K, N);
@@ -3181,7 +3182,7 @@ int rocket_matmul_int8(int fd, int M, int K, int N,
     /* M==1 GEMV: the planner takes M in multiples of 4 (same as fp16, see
      * mm_plan_geom). Pad to a 4-row tile (zero pad rows contribute 0 to the
      * integer dot products — no saturation risk), return row 0. */
-    if (M == 1) MM_PAD_M1(fd, K, N, A, B, C, int8_t, int32_t, rocket_matmul_int8);
+    if (M == 1) MM_PAD_M1(K, N, A, C, int8_t, int32_t, rocket_matmul_int8(fd, 4, K, N, Ap_, B, Cp_));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan_int8(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_int8: unsupported shape M=%d K=%d N=%d "
@@ -3383,13 +3384,23 @@ int rocket_matmul_plan_int4(int M, int K, int N, int *pMt, int *pKt, int *pNt)
     return mm_plan_geom(&mm_geom_int4, M, K, N, 0, pMt, pKt, pNt);
 }
 
+/* The group-wise int4 tiling: a K-tile lies inside one quant group, so Kt is the largest
+ * divisor of the group that fits. The int16 saturation bound caps the group at 640 and the
+ * nibble packing halves its bytes, so at the part's own tile sizes the divisor is the group
+ * itself; a ROCKET_MM_MT/NT override can leave less room than that. */
+int mm_plan_int4_gw(int M, int K, int N, int group, int *pMt, int *pKt, int *pNt)
+{
+    return mm_plan_geom(&mm_geom_int4_gw, M, K, N, group, pMt, pKt, pNt);
+}
+
 int rocket_matmul_int4_ex(int fd, int M, int K, int N,
                           const int8_t *A, const int8_t *B, int32_t *C, int kt_cap)
 {
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT4))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
-        MM_PAD_M1(fd, K, N, A, B, C, int8_t, int32_t, rocket_matmul_int4);
+        MM_PAD_M1(K, N, A, C, int8_t, int32_t,
+                  rocket_matmul_int4_ex(fd, 4, K, N, Ap_, B, Cp_, kt_cap));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan_int4(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_int4: unsupported shape M=%d K=%d N=%d "
@@ -3547,9 +3558,9 @@ int rocket_matmul_int4(int fd, int M, int K, int N,
  * A, B are PRE-QUANTIZED int4 in [-7,7] (one per int8_t); a_scale is [M*nG],
  * b_scale is [N*nG] (row-major, nG = K/group), the caller's per-group quant scales
  * (incl. Hadamard, applied to the full K row before the per-group quant). The K-tile
- * is forced to `group`, so each tile IS one quant group and its int16 partial is
- * scaled by that group's a*b scale during the host fp32 accumulation -- no extra
- * NPU work vs the raw int4 path, just a per-tile multiply on readback. group must
+ * lies inside one quant group (it IS the group wherever that fits the CBUF), so its
+ * int16 partial is scaled by that group's a*b scale during the host fp32 accumulation
+ * -- no extra NPU work vs the raw int4 path, just a per-tile multiply on readback. group must
  * divide K, be %32, and be <= the int16-saturation bound (49*group < 32767 for
  * [-7,7]; the backend uses 128). Returns 0, or <0 on unsupported shape.
  * ==========================================================================*/
@@ -3566,13 +3577,12 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
         return ROCKET_E_SHAPE;
     }
     int Mt, Kt, Nt;
-    if (rocket_matmul_plan_int4(M, K, N, &Mt, &Kt, &Nt) < 0) {
+    if (mm_plan_int4_gw(M, K, N, group, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_int4_groupwise: unsupported shape M=%d K=%d N=%d\n", M, K, N);
         return -1;
     }
-    Kt = group;                                   /* one K-tile == one quant group */
-    int nG = K / group;
-    int nMt = (M + Mt - 1) / Mt, nNt = (N + Nt - 1) / Nt, nKt = nG;
+    int nG = K / group, kt_per_group = group / Kt;     /* quant groups; K-tiles inside one */
+    int nMt = (M + Mt - 1) / Mt, nNt = (N + Nt - 1) / Nt, nKt = K / Kt;
     size_t in_slot  = (size_t)rup(Mt, 4)  * rup(Kt, 32);
     size_t wt_slot  = (size_t)rup(Nt, 64) * rup(Kt, 32);
     size_t out_slot = (size_t)rup(Mt, 4)  * rup(Nt, 16);
@@ -3655,7 +3665,7 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
                 tasks[nb].regcmd = (uint32_t)(regcmd.dma_address + (size_t)nb * RC_STRIDE * sizeof(uint64_t));
                 tasks[nb].regcmd_count = p.task_count;
                 bm0[nb] = m0; bn0[nb] = n0; bMtile[nb] = Mtile; bNtile[nb] = Ntile;
-                bki[nb] = ki; boff[nb] = out_off;
+                bki[nb] = ki / kt_per_group; boff[nb] = out_off;
                 nb++; done_tiles++;
 
                 if (nb == BATCH || done_tiles == total) {
@@ -3741,7 +3751,7 @@ int rocket_matmul_int16_exact(int fd, int M, int K, int N,
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT8))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
-        MM_PAD_M1(fd, K, N, A, B, C, int16_t, int64_t, rocket_matmul_int16_exact);
+        MM_PAD_M1(K, N, A, C, int16_t, int64_t, rocket_matmul_int16_exact(fd, 4, K, N, Ap_, B, Cp_));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan_int8(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_int16_exact: unsupported shape M=%d K=%d N=%d "
@@ -3813,7 +3823,7 @@ int rocket_matmul_bf16(int fd, int M, int K, int N,
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_BF16))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
-        MM_PAD_M1(fd, K, N, A, B, C, float, float, rocket_matmul_bf16);
+        MM_PAD_M1(K, N, A, C, float, float, rocket_matmul_bf16(fd, 4, K, N, Ap_, B, Cp_));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan_bf16(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_bf16: unsupported shape M=%d K=%d N=%d "
@@ -3977,7 +3987,7 @@ int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_FP16))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
-        MM_PAD_M1(fd, K, N, A, B, C, _Float16, float, rocket_matmul_fp16_f32out);
+        MM_PAD_M1(K, N, A, C, _Float16, float, rocket_matmul_fp16_f32out(fd, 4, K, N, Ap_, B, Cp_));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_fp16_f32out: unsupported shape M=%d K=%d N=%d "
@@ -4144,7 +4154,7 @@ int rocket_matmul_tf32(int fd, int M, int K, int N,
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_TF32))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
-        MM_PAD_M1(fd, K, N, A, B, C, float, float, rocket_matmul_tf32);
+        MM_PAD_M1(K, N, A, C, float, float, rocket_matmul_tf32(fd, 4, K, N, Ap_, B, Cp_));
     int Mt, Kt, Nt;
     if (rocket_matmul_plan_tf32(M, K, N, &Mt, &Kt, &Nt) < 0) {
         ROCKET_LOGE("rocket_matmul_tf32: unsupported shape M=%d K=%d N=%d "

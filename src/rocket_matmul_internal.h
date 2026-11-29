@@ -146,6 +146,10 @@ typedef struct {
  * rocket_matmul_plan). Returns 0, or <0 if the shape is unsupported. */
 int mm_plan_init(mm_plan *pl, int M, int K, int N);
 
+/* The group-wise int4 tiling, shared by the one-shot and the resident path: Kt is the largest
+ * divisor of `group` that fits the CBUF. Returns the job count, or ROCKET_E_SHAPE. */
+int mm_plan_int4_gw(int M, int K, int N, int group, int *pMt, int *pKt, int *pNt);
+
 /* Like mm_plan_init but PIN the output-tile Nt and/or the contraction-tile Kt to a
  * caller-given value (0 = leave free, the planner maximizes/caps it as usual). Used by
  * the cross-op fused FFN to force a producer matmul's Nt == a consumer matmul's Kt (a
