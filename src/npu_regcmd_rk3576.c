@@ -2695,6 +2695,13 @@ static int gen_conv2d_rk3576_fill(conv_params_t *p, int dw, unsigned prec,
         float conv_scale = (p->out_scale != 0.0f)
             ? (p->in_scale * p->w_scale) / p->out_scale : 1.0f;
         rocket_rk3576_requant_params(conv_scale, &scale, &shift);
+        /* Past the converter's range the register would take the shift modulo its field, and
+         * a zero, negative, infinite or NaN scale derives a shift past it. */
+        if (shift > 63) {
+            ROCKET_LOGE("rk3576 conv: a requant scale of %g * %g / %g has no OUT_CVT pair\n",
+                        (double)p->in_scale, (double)p->w_scale, (double)p->out_scale);
+            return -1;
+        }
         dpu.out_cvt_scale  = (uint16_t)scale;
         dpu.out_cvt_shift  = (uint8_t)shift;
         dpu.out_cvt_offset = (uint32_t)(p->output_zero_point - 0x80);

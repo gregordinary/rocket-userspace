@@ -17,6 +17,7 @@
  * OH = (IH-1)*scale - 2*pad + (k-1) + 1 = IH*scale). The depthwise ConvTranspose lowers
  * onto the HW-validated forward conv, so these inherit it bit-for-bit.
  */
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -67,9 +68,19 @@ static rocket_conv_transpose2d_desc upsample_desc(int mode, int C, int IH, int I
     return d;
 }
 
+/* What both the device path and the host reference need of a shape: positive dimensions and
+ * scales, and an output extent and a kernel (up to twice the scale) that fit an int. Nothing
+ * this library runs comes near the bound. */
+static int upsample_ok(int C, int IH, int IW, int sy, int sx)
+{
+    return C > 0 && IH > 0 && IW > 0 && sy > 0 && sx > 0 &&
+           sy <= INT_MAX / 2 && sx <= INT_MAX / 2 &&
+           IH <= INT_MAX / sy && IW <= INT_MAX / sx;
+}
+
 static int upsample_plan(int mode, int C, int IH, int IW, int sy, int sx)
 {
-    if (C <= 0 || IH <= 0 || IW <= 0 || sy <= 0 || sx <= 0) return -1;
+    if (!upsample_ok(C, IH, IW, sy, sx)) return ROCKET_E_SHAPE;
     int KH, KW;
     rocket_conv_transpose2d_desc d = upsample_desc(mode, C, IH, IW, sy, sx, &KH, &KW);
     return rocket_conv_transpose2d_plan(&d);
@@ -89,8 +100,8 @@ static int upsample_run(int fd, int mode, const _Float16 *in, _Float16 *out,
     int pr = rocket_conv_transpose2d_plan(&d);
     if (pr) return pr;
     _Float16 *W = malloc((size_t)C * KH * KW * sizeof(_Float16));
-    if (!W) return -5;
-    if (build_kernel(mode, C, KH, KW, sy, sx, W) != 0) { free(W); return -5; }
+    if (!W) return ROCKET_E_NOMEM;
+    if (build_kernel(mode, C, KH, KW, sy, sx, W) != 0) { free(W); return ROCKET_E_NOMEM; }
     int rc = rocket_conv_transpose2d_fp16(fd, &d, in, W, out);
     free(W);
     return rc;
@@ -99,7 +110,7 @@ static int upsample_run(int fd, int mode, const _Float16 *in, _Float16 *out,
 int rocket_upsample_nearest_fp16(int fd, const _Float16 *in, _Float16 *out,
                                  int C, int IH, int IW, int sy, int sx)
 {
-    if (!in || !out) return -1;
+    if (!in || !out || !upsample_ok(C, IH, IW, sy, sx)) return ROCKET_E_SHAPE;
     if (fd < 0) { rocket_upsample_nearest_ref_fp16(in, out, C, IH, IW, sy, sx); return 0; }
     return upsample_run(fd, 0, in, out, C, IH, IW, sy, sx);
 }
@@ -107,7 +118,7 @@ int rocket_upsample_nearest_fp16(int fd, const _Float16 *in, _Float16 *out,
 int rocket_upsample_bilinear_fp16(int fd, const _Float16 *in, _Float16 *out,
                                   int C, int IH, int IW, int sy, int sx)
 {
-    if (!in || !out) return -1;
+    if (!in || !out || !upsample_ok(C, IH, IW, sy, sx)) return ROCKET_E_SHAPE;
     if (fd < 0) { rocket_upsample_bilinear_ref_fp16(in, out, C, IH, IW, sy, sx); return 0; }
     return upsample_run(fd, 1, in, out, C, IH, IW, sy, sx);
 }

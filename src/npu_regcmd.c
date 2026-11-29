@@ -315,14 +315,20 @@ struct conv_task {
 
 /* The CNA holds the input width and height and the output width in 11 bits each, the output
  * atomics in 18 (DATAOUT_ATOMICS is 22 bits in the database, and 18 is the range the
- * programs were validated over), and the DPU holds each extent minus one in 13. A value past
- * its field wraps, and the task computes a full, plausible output of the wrong extent (an
- * int8 conv tile 2500 columns wide computes 452), so the emitter refuses it. */
+ * programs were validated over), the input channels minus one in 14, the kernel count in 14
+ * and the kernel's width and height in 5 each, and the DPU holds each extent minus one in 13.
+ * A value past its field wraps, and the task computes a full, plausible output of the wrong
+ * extent (an int8 conv tile 2500 columns wide computes 452), so the emitter refuses it. The
+ * counts held minus one wrap at zero, which is refused the same way. */
 static int task_fits(const struct conv_task *t)
 {
     const struct { const char *name; unsigned long v, max; } f[] = {
         { "CNA input width",    t->in_w,              0x7FF },
         { "CNA input height",   t->in_h,              0x7FF },
+        { "CNA input channel",  (unsigned)(t->in_c - 1), 0x3FFF },
+        { "CNA weight kernels", t->kernels,           0x3FFF },
+        { "CNA kernel width",   t->kw,                0x1F },
+        { "CNA kernel height",  t->kh,                0x1F },
         { "CNA output width",   t->out_w,             0x7FF },
         { "CNA output atomics", (unsigned long)t->out_w * t->out_h, 0x3FFFF },
         { "DPU width",          (unsigned)(t->out_w - 1), 0x1FFF },
@@ -335,6 +341,11 @@ static int task_fits(const struct conv_task *t)
                         "compute a wrapped extent\n", f[k].name, f[k].v, f[k].max);
             return 0;
         }
+    if (t->in_w == 0 || t->in_h == 0) {
+        ROCKET_LOGE("npu_regcmd: an input cube of %ux%u has no element to read\n",
+                    t->in_w, t->in_h);
+        return 0;
+    }
     /* A diagnostic override can ask for more grains than the 10-bit field holds. Refused here
      * rather than by an assert, which a release build compiles out. */
     if (t->grains > 0x3FF) {
@@ -1338,8 +1349,10 @@ int gen_conv2d_dw_fp16(conv_params_t *params)
  *     at one mantissa pattern), and the offset out_zp - 0x80. Per tensor: Mesa's per-scale
  *     truncate list is not reproduced.
  *   - CPEND: BS_OW_OP = 0x80 - weight_zero_point, with OD_BYPASS clear.
- * The caller sets the output geometry, where the two programs differ. */
-static void int8_out_epilogue(struct conv_task *t, const conv_params_t *p)
+ * The caller sets the output geometry, where the two programs differ. Returns 0, or -1 for a
+ * scale whose shift the converter does not take (below 1 or above 63; a zero, negative,
+ * infinite or NaN scale derives one of those). */
+static int int8_out_epilogue(struct conv_task *t, const conv_params_t *p)
 {
     uint32_t pad_byte = (((uint32_t)p->input_zero_point & 0xff) - 0x80u) & 0xffu;
     unsigned scale, shift;
@@ -1350,12 +1363,18 @@ static void int8_out_epilogue(struct conv_task *t, const conv_params_t *p)
     t->od_bypass = 0;
     t->ow_op = 0x80 - (uint32_t)p->weight_zero_point;
     npu_out_cvt_pair((p->in_scale * p->w_scale) / p->out_scale, &scale, &shift);
+    if (shift < 1 || shift > 63) {
+        ROCKET_LOGE("npu_regcmd: a requant scale of %g * %g / %g has no OUT_CVT pair\n",
+                    (double)p->in_scale, (double)p->w_scale, (double)p->out_scale);
+        return -1;
+    }
     t->cvt.scale = (uint16_t)scale;
     t->cvt.shift = (uint8_t)shift;
     t->cvt.offset = (uint32_t)(p->output_zero_point - 0x80);
     t->bs = p->bs_mul_perc ? BS_BIAS_MUL : BS_BIAS;
     t->bias_addr = p->bias_iova;
     t->bs_shift = p->bs_mul_shift;
+    return 0;
 }
 
 /*
@@ -1417,7 +1436,7 @@ static int conv_int8(conv_params_t *p, int depthwise)
     t.surf_add = t.dst_surf_stride * (uint32_t)env_ul("ROCKET_CONV_INT8_SURF_MULT", 8);
 
     if (!depthwise && p->int8_out) {
-        int8_out_epilogue(&t, p);
+        if (int8_out_epilogue(&t, p) != 0) return -1;
         t.size_e = (unsigned)env_ul("ROCKET_CONV_INT8_SIZE_E", 1) & 0x7;
         t.surf_add = t.dst_surf_stride * (uint32_t)env_ul("ROCKET_CONV_INT8_SURF_MULT", 2);
     }
@@ -1425,7 +1444,7 @@ static int conv_int8(conv_params_t *p, int depthwise)
         t.od_bypass = 0;
         t.ow_op = 0x80 - (uint32_t)p->weight_zero_point;
         if (p->int8_out) {
-            int8_out_epilogue(&t, p);
+            if (int8_out_epilogue(&t, p) != 0) return -1;
             t.size_e = 3;
             t.surf_add = t.dst_surf_stride * 4;
         }

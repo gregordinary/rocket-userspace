@@ -38,14 +38,17 @@
  */
 
 /* Returns the output size along one axis, rounded down, with VALID or explicit-pad
- * semantics. */
+ * semantics. The arithmetic is 64-bit and the result saturates to the int range. With
+ * `stride` < 1 the result is 0. */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 static inline int rocket_pool_out_dim(int in, int k, int stride, int pad_lo, int pad_hi)
 {
-    return (in + pad_lo + pad_hi - k) / stride + 1;
+    if (stride < 1) return 0;
+    const int64_t n = ((int64_t)in + pad_lo + pad_hi - k) / stride + 1;
+    return n > INT32_MAX ? INT32_MAX : n < INT32_MIN ? INT32_MIN : (int)n;
 }
 
 typedef struct {

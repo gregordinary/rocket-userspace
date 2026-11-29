@@ -45,7 +45,9 @@ int rocket_upsample_nearest_plan(int C, int IH, int IW, int scale_y, int scale_x
 int rocket_upsample_bilinear_plan(int C, int IH, int IW, int scale_y, int scale_x);
 
 /* Computes the nearest-neighbor upsample by block replication. With `fd` < 0 it computes the
- * CPU reference. */
+ * CPU reference. Returns 0 on success and a negative value on error. With or without a
+ * device, a NULL buffer, a dimension or a scale below 1, or an output extent past the int
+ * range returns `ROCKET_E_SHAPE`. */
 int  rocket_upsample_nearest_fp16(int fd, const _Float16 *in, _Float16 *out,
                                   int C, int IH, int IW, int scale_y, int scale_x);
 /* Computes the nearest upsample on the CPU, independently of the NPU path:
@@ -54,7 +56,8 @@ void rocket_upsample_nearest_ref_fp16(const _Float16 *in, _Float16 *out,
                                       int C, int IH, int IW, int scale_y, int scale_x);
 
 /* Computes the bilinear upsample with the half-pixel map and a zero boundary. With `fd` < 0 it
- * computes the CPU reference. */
+ * computes the CPU reference. The return value and the refusals are those of
+ * `rocket_upsample_nearest_fp16`. */
 int  rocket_upsample_bilinear_fp16(int fd, const _Float16 *in, _Float16 *out,
                                    int C, int IH, int IW, int scale_y, int scale_x);
 /* Computes the bilinear upsample on the CPU, independently of the NPU path: 2-tap half-pixel

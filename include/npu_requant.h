@@ -18,9 +18,11 @@
  * `MUL` contains the scale's implicit bit and its top 14 mantissa bits, rounded up by one
  * unit. It is therefore 15 bits: 0x4001-0x7FFF, or 0x4000 where the rounding produced a
  * carry-out. `SHIFT` is the register value: 141 minus the biased exponent, already
- * pre-decremented. A host model therefore shifts by exactly the amount the DPU applies. The
- * caller must refuse a scale whose `SHIFT` falls outside the register's field. The RK3588
- * int8-out entry refuses one outside 1-63.
+ * pre-decremented. A host model therefore shifts by exactly the amount the DPU applies.
+ *
+ * The caller must refuse a scale whose `SHIFT` falls outside the register's field. The RK3588
+ * int8-out generators refuse one outside 1-63, and the RK3576 int8 generator one above 63.
+ * A zero, negative, infinite or NaN scale derives a shift outside both.
  *
  * Caution: bit 15 of the multiplier is a sign. The RK3588 and the RK3576 both read
  * `OUT_CVT_SCALE` [15:0] as a signed 16-bit value. `MUL` 0x8000 multiplies by -32768, and

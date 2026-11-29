@@ -130,7 +130,7 @@ void rocket_global_avgpool_ref_fp16(int C, int H, int W,
     for (int c = 0; c < C; c++) {
         double acc = 0.0;
         const _Float16 *p = in + (size_t)c * H * W;
-        for (int i = 0; i < H * W; i++) acc += (double)p[i];
+        for (size_t i = 0; i < (size_t)H * W; i++) acc += (double)p[i];
         out[c] = (_Float16)(acc * inv);
     }
 }
@@ -298,7 +298,7 @@ void rocket_global_maxpool_ref_fp16(int C, int H, int W,
     for (int c = 0; c < C; c++) {
         const _Float16 *p = in + (size_t)c * H * W;
         _Float16 m = p[0];
-        for (int i = 1; i < H * W; i++) if (p[i] > m) m = p[i];
+        for (size_t i = 1; i < (size_t)H * W; i++) if (p[i] > m) m = p[i];
         out[c] = m;
     }
 }
@@ -309,7 +309,7 @@ void rocket_global_minpool_ref_fp16(int C, int H, int W,
     for (int c = 0; c < C; c++) {
         const _Float16 *p = in + (size_t)c * H * W;
         _Float16 m = p[0];
-        for (int i = 1; i < H * W; i++) if (p[i] < m) m = p[i];
+        for (size_t i = 1; i < (size_t)H * W; i++) if (p[i] < m) m = p[i];
         out[c] = m;
     }
 }
@@ -446,6 +446,10 @@ int rocket_global_minpool_fp16(int fd, int C, int H, int W,
     return run_global_extrema_pool(fd, C, H, W, POOL_METHOD_MIN, in, out);
 }
 
+/* The matmul lowerings below pad their dimensions up before the matmul can refuse them, so
+ * they hold the matmul's own bound first. */
+#define ROCKET_REDUCE_MM_DIM (1 << 24)
+
 /* ===================================================================== *
  * Feature-axis reduce (sum/mean over the hidden axis, per row)          *
  * via a ones-vector matmul. The rationale is at the entry below.       *
@@ -475,6 +479,7 @@ int rocket_reduce_feature_fp16(int fd, int M, int H,
                                const _Float16 *in, float *out, int mean)
 {
     if (M < 1 || H < 1) return ROCKET_E_SHAPE;
+    if (M > ROCKET_REDUCE_MM_DIM || H > ROCKET_REDUCE_MM_DIM) return ROCKET_E_SHAPE;
 
     /* No device: exact host reduction (always correct). */
     if (fd < 0) { rocket_reduce_feature_ref_fp16(M, H, in, out, mean); return 0; }
@@ -549,6 +554,7 @@ int rocket_cumsum_fp16(int fd, int M, int N, const _Float16 *in, _Float16 *out,
                        int exclusive, int reverse)
 {
     if (M < 1 || N < 1) return ROCKET_E_SHAPE;
+    if (M > ROCKET_REDUCE_MM_DIM || N > ROCKET_REDUCE_MM_DIM) return ROCKET_E_SHAPE;
 
     /* No device: exact host scan (always correct). */
     if (fd < 0) { rocket_cumsum_ref_fp16(M, N, in, out, exclusive, reverse); return 0; }

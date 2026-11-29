@@ -47,14 +47,23 @@
  * spatial tile (`G` channels, one output row by one column) does not fit the feature budget.
  */
 
-/* Returns the output extent along one axis. `dil` is the dilation rate (1 = none). */
+/* Returns the output extent along one axis. `dil` is the dilation rate (1 = none). The
+ * arithmetic is 64-bit and the result saturates to the int range. A shape past every entry's
+ * bounds therefore still gives an extent its checks refuse. With `stride` < 1 the result is
+ * 0. */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+static inline int rocket_conv_dim_sat(int64_t v)
+{
+    return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int)v;
+}
 static inline int rocket_conv_out_dim(int in, int k, int stride, int pad, int dil)
 {
-    return (in + 2 * pad - (dil * (k - 1) + 1)) / stride + 1;
+    if (stride < 1) return 0;
+    const int64_t span = (int64_t)in + 2 * (int64_t)pad - ((int64_t)dil * ((int64_t)k - 1) + 1);
+    return rocket_conv_dim_sat(span / stride + 1);
 }
 
 /* A convolution descriptor: the shapes and hyperparameters, and no buffers. */
@@ -136,17 +145,17 @@ static inline int rocket_conv2d_ow(const rocket_conv2d_desc *d)
  * asymmetric SAME. */
 static inline int rocket_conv2d_trail_y(const rocket_conv2d_desc *d)
 {
-    int reach = (rocket_conv2d_oh(d) - 1) * d->stride_y + (d->dil_y ? d->dil_y : 1) *
-                (d->kh - 1) + 1;
-    int have  = d->pad_top + d->ih;
-    return reach > have ? reach - have : 0;
+    const int64_t reach = ((int64_t)rocket_conv2d_oh(d) - 1) * d->stride_y +
+                          (int64_t)(d->dil_y ? d->dil_y : 1) * ((int64_t)d->kh - 1) + 1;
+    const int64_t have  = (int64_t)d->pad_top + d->ih;
+    return reach > have ? rocket_conv_dim_sat(reach - have) : 0;
 }
 static inline int rocket_conv2d_trail_x(const rocket_conv2d_desc *d)
 {
-    int reach = (rocket_conv2d_ow(d) - 1) * d->stride_x + (d->dil_x ? d->dil_x : 1) *
-                (d->kw - 1) + 1;
-    int have  = d->pad_left + d->iw;
-    return reach > have ? reach - have : 0;
+    const int64_t reach = ((int64_t)rocket_conv2d_ow(d) - 1) * d->stride_x +
+                          (int64_t)(d->dil_x ? d->dil_x : 1) * ((int64_t)d->kw - 1) + 1;
+    const int64_t have  = (int64_t)d->pad_left + d->iw;
+    return reach > have ? rocket_conv_dim_sat(reach - have) : 0;
 }
 
 /* Checks a descriptor against the supported set: the alignment, and the CBUF fit of a single
@@ -546,9 +555,11 @@ typedef struct {
 
 /* Returns the output height and width a descriptor implies. Pure. */
 static inline int rocket_conv_transpose2d_oh(const rocket_conv_transpose2d_desc *d)
-{ return (d->ih - 1) * d->stride_y - 2 * d->pad_top + d->dil_y * (d->kh - 1) + d->opad_y + 1; }
+{ return rocket_conv_dim_sat(((int64_t)d->ih - 1) * d->stride_y - 2 * (int64_t)d->pad_top +
+                             (int64_t)d->dil_y * ((int64_t)d->kh - 1) + d->opad_y + 1); }
 static inline int rocket_conv_transpose2d_ow(const rocket_conv_transpose2d_desc *d)
-{ return (d->iw - 1) * d->stride_x - 2 * d->pad_left + d->dil_x * (d->kw - 1) + d->opad_x + 1; }
+{ return rocket_conv_dim_sat(((int64_t)d->iw - 1) * d->stride_x - 2 * (int64_t)d->pad_left +
+                             (int64_t)d->dil_x * ((int64_t)d->kw - 1) + d->opad_x + 1); }
 
 /* Checks a descriptor against the supported set: the lowering's feasibility and the forward
  * conv's CBUF fit. Pure, with no hardware. Returns 0 if the descriptor runs, and a negated
