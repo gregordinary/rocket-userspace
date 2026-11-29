@@ -2036,11 +2036,11 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
         if (ktiles < 1)     ktiles = 1;
         size_t need = (size_t)ktiles * out_slot * sizeof(_Float16) + CBUF_BANK;
         if (ping->handle == 0) {
-            if (rocket_bo_alloc(fd, need, &ping_local) < 0) return -1;
+            if (rocket_bo_alloc32(fd, need, &ping_local) != 0) return -1;
             ping = &ping_local;
         }
         if (pong->handle == 0) {
-            if (rocket_bo_alloc(fd, need, &pong_local) < 0) {
+            if (rocket_bo_alloc32(fd, need, &pong_local) != 0) {
                 if (ping_local.handle) rocket_bo_free(fd, &ping_local);
                 return -1;
             }
@@ -2348,13 +2348,7 @@ int mm_compute_kacc_cube(int fd, const mm_plan *pl, mm_bos *b, rocket_bo *cube, 
     bufs[finidx] = cube;
     if (nKt > 1) {
         size_t need = (size_t)nTiles * out_slot * sizeof(_Float16) + CBUF_BANK;
-        if (rocket_bo_alloc(fd, need, &pong_local) < 0) return -1;
-        {
-            rocket_bo *const chk[] = { &pong_local };
-            if (rocket_op_iova_overflow("rocket_matmul (kacc pong)", chk, 1)) {
-                rocket_bo_free(fd, &pong_local); return -1;
-            }
-        }
+        if (rocket_bo_alloc32(fd, need, &pong_local) != 0) return -1;
         bufs[finidx ^ 1] = &pong_local;
     } else {
         bufs[finidx ^ 1] = cube;   /* unused (accumulate is always 0 at nKt==1) */

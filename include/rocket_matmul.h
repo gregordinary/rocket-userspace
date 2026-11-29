@@ -922,6 +922,10 @@ void            rocket_ctx_free(rocket_ctx *ctx);
 #define ROCKET_CTX_TILING_CANONICAL 0x1u
 rocket_ctx     *rocket_ctx_create_ex(int nthreads, unsigned flags);
 
+/* Packs the weight `B` [N,K] into resident BOs on the context's worker fds. Returns NULL for
+ * a shape the plan refuses and for a failed allocation or cache sync. It also returns NULL
+ * for a weight BO whose last byte lies above the low 4 GB that a regcmd can address. A caller
+ * whose pack returns NULL streams the weight instead (`rocket_matmul_fp16_stream`). */
 rocket_weights *rocket_weights_pack(rocket_ctx *ctx, int M, int K, int N, const _Float16 *B);
 void            rocket_weights_free(rocket_ctx *ctx, rocket_weights *w);
 

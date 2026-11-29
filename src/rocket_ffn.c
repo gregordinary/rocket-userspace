@@ -172,8 +172,9 @@ int rocket_ffn_fp16_fused(int fd, int M, int H, int I,
     hu = 1;
     if (mm_bos_alloc(fd, &pld, &bd) < 0) goto fb;
     hd = 1;
-    if (rocket_bo_alloc(fd, cube_bytes, &cube_g) < 0) goto fb;
-    if (rocket_bo_alloc(fd, cube_bytes, &cube_u) < 0) goto fb;
+    /* Programmed into 32-bit address fields, like every BO mm_bos_alloc makes. */
+    if (rocket_bo_alloc32(fd, cube_bytes, &cube_g) != 0) goto fb;
+    if (rocket_bo_alloc32(fd, cube_bytes, &cube_u) != 0) goto fb;
 
     /* gate = x·Wg^T, up = x·Wu^T — each left as a FULL output cube (no de-tile). */
     mm_pack_input(fd,   &plg, &bg, x);
@@ -313,7 +314,7 @@ int rocket_mlp_fp16_fused(int fd, int M, int Din, int Dff, int Dout,
     h1 = 1;
     if (mm_bos_alloc(fd, &p2, &b2m) < 0) goto fb;
     h2 = 1;
-    if (rocket_bo_alloc(fd, cube_bytes, &cube) < 0) goto fb;
+    if (rocket_bo_alloc32(fd, cube_bytes, &cube) != 0) goto fb;   /* 32-bit address fields */
 
     /* fc1 = x·W1^T, left as a FULL output cube (no de-tile) */
     mm_pack_input(fd,   &p1, &b1m, x);

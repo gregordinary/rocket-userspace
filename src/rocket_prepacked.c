@@ -250,10 +250,12 @@ static rocket_weights *rkw_weights_pack(rocket_ctx *ctx, int M, int K, int N,
                                    ww->pl.nKt, ww->pl.nNt, ww->pl.wt_slot,
                                    ww->bos.wt_all.size };
         /* resident weight BO for this worker's N-slice: same size/layout as the shared
-         * scratch's wt_all (same plan). Prezero it once (mirrors mm_bos_alloc) so the
-         * scatter below -- which runs with the scratch's prezeroed flag set -- writes
-         * only live tile lanes and leaves the padding zero. */
-        if (rocket_bo_alloc(ctx->fd[t], ww->bos.wt_all.size, &w->wt[t]) != 0) {
+         * scratch's wt_all (same plan). Its address goes into a 32-bit regcmd field, and a
+         * large resident model is what reaches the end of the fd's 4 GB window, so a BO past
+         * it is refused here and the caller streams instead. Prezero it once (mirrors
+         * mm_bos_alloc) so the scatter below -- which runs with the scratch's prezeroed flag
+         * set -- writes only live tile lanes and leaves the padding zero. */
+        if (rocket_bo_alloc32(ctx->fd[t], ww->bos.wt_all.size, &w->wt[t]) != 0) {
             ROCKET_LOGE("rocket_weights_pack: wt BO alloc failed (worker %d, %zuMB)\n",
                     t, ww->bos.wt_all.size >> 20);
             goto fail;
