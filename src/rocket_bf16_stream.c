@@ -320,6 +320,7 @@ static int bfs_nstep(int N, int nthreads)
 int rocket_matmul_bf16_mt(int M, int K, int N,
                           const float *A, const float *B, float *C, int nthreads)
 {
+    if (M <= 0 || K <= 0 || N <= 0 || !A || !B || !C) return ROCKET_E_SHAPE;
     if (nthreads < 1) nthreads = 1;
     if (nthreads > BFS_MAX_WORKERS) nthreads = BFS_MAX_WORKERS;
     int Nstep = bfs_nstep(N, nthreads);
@@ -416,6 +417,7 @@ void rocket_bf16_stream_free(rocket_bf16_stream *s)
 
 static bfs_scratch *bfs_scratch_alloc(rocket_bf16_stream *s, int M, int K, int N)
 {
+    if (M <= 0 || K <= 0 || N <= 0) return NULL;   /* else the N split yields no worker at all */
     bfs_scratch *sc = calloc(1, sizeof(*sc));
     if (!sc) return NULL;
     sc->M = M; sc->K = K; sc->N = N;
@@ -491,7 +493,7 @@ static void *bfs_run_worker(void *a)
 int rocket_matmul_bf16_stream(rocket_bf16_stream *s, int M, int K, int N,
                               const float *A, const float *B, float *C)
 {
-    if (!s) return -1;
+    if (!s || !A || !B || !C) return -1;
     bfs_scratch *sc = bfs_ctx_scratch(s, M, K, N);
     if (!sc) return -1;
 

@@ -36,6 +36,9 @@ typedef ROCKET_FLOAT16_T _Float16;
  * The one-shot `rocket_matmul_fp16` accepts `M` = 1 and pads it internally to a
  * height-4 tile. The multicore, streaming and prepacked entries do not pad, and refuse
  * `M` = 1. A single-vector caller of those entries must pad `M` to 4.
+ *
+ * Every matmul entry refuses a NULL operand and a dimension below 1 before it reads an
+ * operand. A matmul returns a negative value and a pack returns NULL.
  */
 
 /* Computes the fp16 tiling plan for `M`, `K` and `N` without touching the hardware. It
@@ -726,7 +729,7 @@ int rocket_matmul_int4(int fd, int M, int K, int N,
 /* Computes the int4 matmul with an explicit cap on `Kt` against int16 saturation. A
  * `kt_cap` > 0 caps the K tile (rounded to a multiple of 32) so that a [-8,7] partial
  * (|.|<=64*Kt) cannot overflow the int16 output. The cap holds at every `M`, the padded
- * `M` = 1 included. `kt_cap`=0 is `rocket_matmul_int4` (no
+ * `M` = 1 included (`tests/arg_guard_gate.c`). `kt_cap`=0 is `rocket_matmul_int4` (no
  * cap). In-model callers pass `kt_cap`=480. */
 int rocket_matmul_int4_ex(int fd, int M, int K, int N,
                           const int8_t *A, const int8_t *B, int32_t *C, int kt_cap);
@@ -1090,7 +1093,9 @@ int rocket_matmul_int8_prepacked_gw(rocket_i8_ctx *ctx, int M, int K, int N,
 
 /* Packs a quantized int4 weight once and keeps it resident (W4A4), the int4 sibling of
  * the resident int8 path, with the same usage. `A` and `B` are int4 that the caller has
- * already quantized, one per `int8_t` in [-7,7], and `C` is raw int32. N fans out across
+ * already quantized, one per `int8_t` in [-7,7], and `C` is raw int32.
+ * `rocket_matmul_int4_prepacked` refuses a weight that `rocket_i4_weights_pack_gw` packed,
+ * and `rocket_matmul_int4_prepacked_gw` refuses one that it did not. N fans out across
  * worker fds, and the weight is scattered once into resident int4 NPU BOs. The path exists
  * to measure int4's multicore throughput against the resident fp16 and int8 paths. A
  * context is not thread-safe, as for `rocket_ctx`: each concurrent host thread must have

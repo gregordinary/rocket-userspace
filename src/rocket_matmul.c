@@ -352,6 +352,20 @@ static int reuse_mode_plan(const mm_plan *pl, int chained)
     return (m == 1 && mm_plan_streams(pl)) ? 0 : m;
 }
 
+/* What every one-shot entry checks before it touches an operand: the M == 1 shim below sizes
+ * its scratch from K and N and copies out of A and into C ahead of the planner, so a bad
+ * dimension or a NULL operand has to be refused first. M itself is the planner's to check. */
+static int mm_args_ok(const char *entry, int M, int K, int N,
+                      const void *A, const void *B, const void *C)
+{
+    if (M > 0 && K > 0 && N > 0 && K <= ROCKET_MM_DIM_MAX && N <= ROCKET_MM_DIM_MAX &&
+        A && B && C)
+        return 1;
+    ROCKET_LOGE("%s: bad argument M=%d K=%d N=%d A=%d B=%d C=%d\n", entry, M, K, N,
+                A != NULL, B != NULL, C != NULL);
+    return 0;
+}
+
 /* Shared M==1 GEMV shim for the dtype one-shot paths. The planners take M in
  * multiples of 4 rows (see mm_plan_geom), so pad the single input row to a
  * height-4 tile, run the dtype's matmul at M=4, and copy back row 0. AT/CT are the
@@ -2480,6 +2494,7 @@ static int mm_wrong_encoding(const char *entry, const char *instead)
 int rocket_matmul_fp16(int fd, int M, int K, int N,
                        const _Float16 *A, const _Float16 *B, _Float16 *C)
 {
+    if (!mm_args_ok("rocket_matmul_fp16", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     if (mm_wrong_encoding("rocket_matmul_fp16",
                           "rocket_matmul_fp16_rk3576 (the same fp16 contraction, "
                           "written as fp32), or rocket_matmul_int8_rk3576 for int8"))
@@ -3016,6 +3031,7 @@ int rocket_matmul_int8_groupwise(int fd, int M, int K, int N,
                                  const float *a_scale, const float *b_scale,
                                  float *Cf, int group)
 {
+    if (!mm_args_ok("rocket_matmul_int8_groupwise", M, K, N, A, B, Cf) || !a_scale || !b_scale) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT8))
         return ROCKET_E_UNSUPPORTED;
     int Mt, Kt, Nt;
@@ -3171,6 +3187,7 @@ int rocket_matmul_plan_int8(int M, int K, int N, int *pMt, int *pKt, int *pNt)
 int rocket_matmul_int8(int fd, int M, int K, int N,
                        const int8_t *A, const int8_t *B, int32_t *C)
 {
+    if (!mm_args_ok("rocket_matmul_int8", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     /* NOT a routing to rocket_matmul_int8_rk3576: that entry writes an int8 surface
      * through the DPU's requant where this one returns the raw int32 accumulation, so
      * silently substituting it would change the contract under the caller. */
@@ -3396,6 +3413,7 @@ int mm_plan_int4_gw(int M, int K, int N, int group, int *pMt, int *pKt, int *pNt
 int rocket_matmul_int4_ex(int fd, int M, int K, int N,
                           const int8_t *A, const int8_t *B, int32_t *C, int kt_cap)
 {
+    if (!mm_args_ok("rocket_matmul_int4", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT4))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
@@ -3569,6 +3587,7 @@ int rocket_matmul_int4_groupwise(int fd, int M, int K, int N,
                                  const float *a_scale, const float *b_scale,
                                  float *Cf, int group)
 {
+    if (!mm_args_ok("rocket_matmul_int4_groupwise", M, K, N, A, B, Cf) || !a_scale || !b_scale) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT4))
         return ROCKET_E_UNSUPPORTED;
     if (group < 32 || group % 32 || K % group || M % 4 || 49 * group >= 32767) {
@@ -3746,6 +3765,7 @@ int rocket_matmul_plan_int16(int M, int K, int N, int *pMt, int *pKt, int *pNt)
 int rocket_matmul_int16_exact(int fd, int M, int K, int N,
                               const int16_t *A, const int16_t *B, int64_t *C)
 {
+    if (!mm_args_ok("rocket_matmul_int16_exact", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     /* int16_exact decomposes into FOUR int8 matmuls, so its hardware requirement is
      * int8, not the native int16 output. Gate on int8. */
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_INT8))
@@ -3820,6 +3840,7 @@ int rocket_matmul_plan_bf16(int M, int K, int N, int *pMt, int *pKt, int *pNt)
 int rocket_matmul_bf16(int fd, int M, int K, int N,
                        const float *A, const float *B, float *C)
 {
+    if (!mm_args_ok("rocket_matmul_bf16", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_BF16))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
@@ -3984,6 +4005,7 @@ free_bos:
 int rocket_matmul_fp16_f32out(int fd, int M, int K, int N,
                               const _Float16 *A, const _Float16 *B, float *C)
 {
+    if (!mm_args_ok("rocket_matmul_fp16_f32out", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_FP16))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */
@@ -4151,6 +4173,7 @@ int rocket_matmul_plan_tf32(int M, int K, int N, int *pMt, int *pKt, int *pNt)
 int rocket_matmul_tf32(int fd, int M, int K, int N,
                        const float *A, const float *B, float *C)
 {
+    if (!mm_args_ok("rocket_matmul_tf32", M, K, N, A, B, C)) return ROCKET_E_SHAPE;
     if (!rocket_hw_dtype_supported(rocket_hw_current(), PREC_TF32))
         return ROCKET_E_UNSUPPORTED;
     if (M == 1)   /* the plans take M in 4s; pad to 4 rows, return row 0 */

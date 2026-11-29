@@ -290,6 +290,7 @@ fail:
 
 static rki_scratch *rki_scratch_alloc(rocket_i8_ctx *ctx, int M, int K, int N, int group)
 {
+    if (M <= 0 || K <= 0 || N <= 0) return NULL;   /* else the N split yields no worker at all */
     rki_scratch *sc = calloc(1, sizeof(*sc));
     if (!sc) return NULL;
     sc->M = M; sc->K = K; sc->N = N; sc->group = group;
@@ -477,8 +478,8 @@ static int rki_scatter_weights(const char *who, rocket_i8_ctx *ctx, rki_scratch 
  * unit; the resident path can't pad — pad M to 4 caller-side). */
 static int rki_shape_ok(const char *who, int M, int K, int N)
 {
-    if (N % 32 != 0 || K % 32 != 0 || M % 4 != 0) {
-        ROCKET_LOGE("%s: unsupported shape M=%d K=%d N=%d (need N%%32, K%%32, M%%4)\n",
+    if (M <= 0 || K <= 0 || N <= 0 || N % 32 != 0 || K % 32 != 0 || M % 4 != 0) {
+        ROCKET_LOGE("%s: unsupported shape M=%d K=%d N=%d (need positive, N%%32, K%%32, M%%4)\n",
                 who, M, K, N);
         return 0;
     }
@@ -488,7 +489,7 @@ static int rki_shape_ok(const char *who, int M, int K, int N)
 rocket_i8_weights *rocket_i8_weights_pack(rocket_i8_ctx *ctx, int M, int K, int N,
                                           const int8_t *B)
 {
-    if (!ctx) return NULL;
+    if (!ctx || !B) return NULL;
     if (!rki_shape_ok("rocket_i8_weights_pack", M, K, N)) return NULL;
 
     rki_scratch *sc = rki_ctx_scratch(ctx, M, K, N, 0);
@@ -512,7 +513,7 @@ rocket_i8_weights *rocket_i8_weights_pack(rocket_i8_ctx *ctx, int M, int K, int 
 rocket_i8_weights *rocket_i8_weights_pack_gw(rocket_i8_ctx *ctx, int M, int K, int N,
                                              const int8_t *B, int group)
 {
-    if (!ctx) return NULL;
+    if (!ctx || !B) return NULL;
     if (!rki_shape_ok("rocket_i8_weights_pack_gw", M, K, N)) return NULL;
     if (group < 32 || group % 32 || K % group) {
         ROCKET_LOGE("rocket_i8_weights_pack_gw: bad group=%d (need >=32, %%32, |K) K=%d\n",

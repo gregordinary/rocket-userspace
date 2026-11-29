@@ -21,6 +21,7 @@
 #include "rocket_npu.h"
 #include "rocket_matmul.h"
 #include "rocket_affinity.h"
+#include "rocket_fanout.h"     /* the N column split */
 
 typedef struct {
     int M, K, N, n0, nsub;
@@ -59,13 +60,13 @@ int rocket_matmul_fp16_mt(int M, int K, int N,
                           const _Float16 *A, const _Float16 *B, _Float16 *C,
                           int nthreads)
 {
+    if (M <= 0 || K <= 0 || N <= 0 || !A || !B || !C) return ROCKET_E_SHAPE;
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 8) nthreads = 8;
 
     /* per-worker column slice, rounded up to a multiple of 16 (rocket_matmul_fp16
      * requires N%16==0; since N is a multiple of 16, the last slice is too). */
-    int Nstep = ((N + nthreads - 1) / nthreads + 15) / 16 * 16;
-    if (Nstep < 16) Nstep = 16;
+    int Nstep = rocket_fanout_nstep(N, nthreads, 16);
 
     int base = rocket_affinity_get_base();  /* spread N in-process pools across the cluster */
     pthread_t th[8];

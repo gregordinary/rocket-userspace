@@ -136,7 +136,8 @@ static inline int rocket_wsig_eq(const rocket_wsig *a, const rocket_wsig *b)
 
 /* ── The worker fan-out ─────────────────────────────────────────────────────────
  *
- * Spawn `n` workers over `args` (an array of `stride`-byte structs) and join them.
+ * Spawn `n` workers over `args` (an array of `stride`-byte structs) and join them. Tasks past
+ * ROCKET_FANOUT_MAX_WORKERS run inline, after the spawned ones are started.
  * A worker whose pthread_create fails runs INLINE, but only after the whole spawn
  * loop — running it in place would serialize every later worker behind its NPU wait,
  * which on a timeout is ~8 s.

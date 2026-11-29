@@ -116,22 +116,24 @@ void rocket_slot_cache_clear(rocket_slot_cache *c, void *owner, const rocket_slo
 void rocket_fanout_run(int n, void *args, size_t stride, void *(*fn)(void *))
 {
     if (n < 1) return;
-    if (n > ROCKET_FANOUT_MAX_WORKERS) n = ROCKET_FANOUT_MAX_WORKERS;
+    /* Every context caps its pool at ROCKET_FANOUT_MAX_WORKERS, so a longer list is a caller
+     * that outgrew it. The extra tasks run on the calling thread: late, but run. */
+    const int nspawn = n < ROCKET_FANOUT_MAX_WORKERS ? n : ROCKET_FANOUT_MAX_WORKERS;
 
     pthread_t th[ROCKET_FANOUT_MAX_WORKERS];
     int joinable[ROCKET_FANOUT_MAX_WORKERS] = {0};
     char *base = (char *)args;
     const int core_base = rocket_affinity_get_base();   /* the base every caller hands its workers */
 
-    for (int t = 0; t < n; t++)
+    for (int t = 0; t < nspawn; t++)
         if (rocket_thread_create_pinned(&th[t], fn, base + (size_t)t * stride, t, core_base) == 0)
             joinable[t] = 1;
 
     /* Spawn failures run here, AFTER the loop, so one of them cannot serialize the
      * workers behind it onto its own NPU wait. */
     for (int t = 0; t < n; t++)
-        if (!joinable[t]) fn(base + (size_t)t * stride);
+        if (t >= nspawn || !joinable[t]) fn(base + (size_t)t * stride);
 
-    for (int t = 0; t < n; t++)
+    for (int t = 0; t < nspawn; t++)
         if (joinable[t]) pthread_join(th[t], NULL);
 }

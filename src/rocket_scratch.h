@@ -31,6 +31,7 @@
 
 #include <assert.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -87,7 +88,16 @@ static inline int rocket_arena_open(rocket_arena *a, rocket_scratch_pool *pool, 
     if (pool) {
         if (pool->cap < need) {
             void *p = realloc(pool->base, need);
-            if (!p) { a->base = NULL; a->cap = 0; a->owned = 0; return -1; }
+            if (!p) {
+                /* Not opened: a caller that skips the close after a failed open must not
+                 * leave the pool counting a frame, nor a later close count it twice. */
+#ifndef NDEBUG
+                pool->open_frames--;
+                a->pool = NULL;
+#endif
+                a->base = NULL; a->cap = 0; a->owned = 0;
+                return -1;
+            }
             pool->base = p;
             pool->cap  = need;
         }
@@ -110,17 +120,23 @@ static inline int rocket_arena_open(rocket_arena *a, rocket_scratch_pool *pool, 
 static inline void *rocket_arena_push(rocket_arena *a, size_t n)
 {
     size_t o = rocket_arena_align_up(a->off, 16);
-    if (o + n > a->cap) return NULL;
+    if (o > a->cap || n > a->cap - o) return NULL;      /* written so that a huge n cannot wrap */
     a->off = o + n;
     return a->base + o;
 }
 
 /* Sum of aligned push sizes for a frame that will carve buffers of the given byte sizes,
- * so a caller can reserve exactly enough in one rocket_arena_open. */
+ * so a caller can reserve exactly enough in one rocket_arena_open. SIZE_MAX when the sum does
+ * not fit a size_t: the open then fails as an allocation of that size does. */
 static inline size_t rocket_arena_reserve(const size_t *sizes, int n)
 {
     size_t t = 0;
-    for (int i = 0; i < n; i++) t += rocket_arena_align_up(sizes[i], 16);
+    for (int i = 0; i < n; i++) {
+        if (sizes[i] > SIZE_MAX - 15) return SIZE_MAX;
+        const size_t s = rocket_arena_align_up(sizes[i], 16);
+        if (s > SIZE_MAX - t) return SIZE_MAX;
+        t += s;
+    }
     return t;
 }
 

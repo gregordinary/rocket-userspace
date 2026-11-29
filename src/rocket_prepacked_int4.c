@@ -209,6 +209,7 @@ fail:
 }
 
 static rk4_scratch *rk4_scratch_alloc(rocket_i4_ctx *ctx, int M, int K, int N, int group) {
+    if (M <= 0 || K <= 0 || N <= 0) return NULL;   /* else the N split yields no worker at all */
     rk4_scratch *sc = calloc(1, sizeof(*sc));
     if (!sc) return NULL;
     sc->M = M; sc->K = K; sc->N = N; sc->group = group;
@@ -317,16 +318,22 @@ fail:
     return -1;
 }
 
-rocket_i4_weights *rocket_i4_weights_pack(rocket_i4_ctx *ctx, int M, int K, int N, const int8_t *B) {
-    if (!ctx) return NULL;
-    /* Up-front shape contract — else rk4_worker_alloc fails deep inside with an
-     * opaque "unsupported slice". N%64 (the int4 weight N-group) keeps every
-     * N-slice aligned; K%32 the K-group; M%4 (or the M==1 GEMV case). */
-    if (N % 64 != 0 || K % 32 != 0 || M % 4 != 0) {   /* the planner's row unit; pad caller-side */
-        ROCKET_LOGE("rocket_i4_weights_pack: unsupported shape M=%d K=%d N=%d "
-                "(need N%%64, K%%32, M%%4)\n", M, K, N);
-        return NULL;
+/* Up-front shape contract — else rk4_worker_alloc fails deep inside with an opaque
+ * "unsupported slice". N%64 (the int4 weight N-group) keeps every N-slice aligned; K%32 the
+ * K-group; M%4 the planner's row unit (pad caller-side). Positive, because a negative multiple
+ * passes every remainder test and then splits into no worker at all. */
+static int rk4_shape_ok(const char *who, int M, int K, int N) {
+    if (M <= 0 || K <= 0 || N <= 0 || N % 64 != 0 || K % 32 != 0 || M % 4 != 0) {
+        ROCKET_LOGE("%s: unsupported shape M=%d K=%d N=%d (need positive, N%%64, K%%32, M%%4)\n",
+                who, M, K, N);
+        return 0;
     }
+    return 1;
+}
+
+rocket_i4_weights *rocket_i4_weights_pack(rocket_i4_ctx *ctx, int M, int K, int N, const int8_t *B) {
+    if (!ctx || !B) return NULL;
+    if (!rk4_shape_ok("rocket_i4_weights_pack", M, K, N)) return NULL;
     rk4_scratch *sc = rk4_ctx_scratch(ctx, M, K, N, 0);
     if (!sc) return NULL;
     rocket_i4_weights *w = calloc(1, sizeof(*w));
@@ -343,12 +350,8 @@ rocket_i4_weights *rocket_i4_weights_pack(rocket_i4_ctx *ctx, int M, int K, int 
  * is baked into B by the caller (the rotation is product-preserving). */
 rocket_i4_weights *rocket_i4_weights_pack_gw(rocket_i4_ctx *ctx, int M, int K, int N,
                                              const int8_t *B, int group) {
-    if (!ctx) return NULL;
-    if (N % 64 != 0 || K % 32 != 0 || M % 4 != 0) {
-        ROCKET_LOGE("rocket_i4_weights_pack_gw: unsupported shape M=%d K=%d N=%d "
-                "(need N%%64, K%%32, M%%4)\n", M, K, N);
-        return NULL;
-    }
+    if (!ctx || !B) return NULL;
+    if (!rk4_shape_ok("rocket_i4_weights_pack_gw", M, K, N)) return NULL;
     if (group < 32 || group % 32 || K % group || 49 * group >= 32767) {
         ROCKET_LOGE("rocket_i4_weights_pack_gw: bad group=%d (need %%32, |K, 49*group<32767) K=%d\n",
                 group, K);
@@ -490,7 +493,12 @@ static void *rk4_thread(void *a) {
 
 int rocket_matmul_int4_prepacked(rocket_i4_ctx *ctx, int M, int K, int N,
                                  const int8_t *A, int32_t *C, rocket_i4_weights *w) {
-    if (!ctx || !w) return -1;
+    if (!ctx || !w || !A || !C) return -1;
+    if (w->group != 0) {   /* a group-wise scratch has no int64 accumulator to write into */
+        ROCKET_LOGE("rocket_matmul_int4_prepacked: weight is group-wise (group=%d) — "
+                "use rocket_matmul_int4_prepacked_gw\n", w->group);
+        return -1;
+    }
     if (!rk4_call_m_ok("rocket_matmul_int4_prepacked", M)) return -1;
     if (K != w->K || N != w->N) {
         ROCKET_LOGE("rocket_matmul_int4_prepacked: shape K=%d N=%d != packed %d/%d\n",
@@ -647,7 +655,7 @@ static void *rk4_thread_gw(void *a) {
 int rocket_matmul_int4_prepacked_gw(rocket_i4_ctx *ctx, int M, int K, int N,
                                     const int8_t *A, const float *a_scale,
                                     const float *b_scale, float *Cf, rocket_i4_weights *w) {
-    if (!ctx || !w || w->group <= 0) return -1;
+    if (!ctx || !w || !A || !a_scale || !b_scale || !Cf || w->group <= 0) return -1;
     if (!rk4_call_m_ok("rocket_matmul_int4_prepacked_gw", M)) return -1;
     if (K != w->K || N != w->N) {
         ROCKET_LOGE("rocket_matmul_int4_prepacked_gw: shape K=%d N=%d != packed %d/%d\n",

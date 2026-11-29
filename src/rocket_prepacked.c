@@ -36,6 +36,7 @@
  * Lifetime: free every rocket_weights (its resident wt BOs) before rocket_ctx_free,
  * which frees the shared scratch (BOs) and then closes the fds.
  */
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +163,7 @@ void rocket_ctx_free(rocket_ctx *ctx)
  * rocket_weights_pack_split. */
 static mm_scratch *scratch_alloc(rocket_ctx *ctx, int M, int K, int N, int split)
 {
+    if (M <= 0 || K <= 0 || N <= 0) return NULL;   /* else the N split yields no worker at all */
     mm_scratch *sc = calloc(1, sizeof(*sc));
     if (!sc) return NULL;
     sc->M = M; sc->K = K; sc->N = N; sc->split = split;
@@ -305,7 +307,7 @@ rocket_weights *rocket_weights_pack_seg(rocket_ctx *ctx, int M, int K, int N,
     mm_wt_seg segs[ROCKET_MAX_FUSE];
     int g0 = 0;
     for (int i = 0; i < nseg; i++) {
-        if (!Bs[i] || Ns[i] <= 0) return NULL;
+        if (!Bs[i] || Ns[i] <= 0 || Ns[i] > N - g0) return NULL;   /* the running sum stays <= N */
         segs[i] = (mm_wt_seg){ Bs[i], g0, Ns[i] };
         g0 += Ns[i];
     }
@@ -539,7 +541,7 @@ static int weights_fit_scratch(const rocket_weights *w, const mm_scratch *sc)
 int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
                                  const _Float16 *A, _Float16 *C, rocket_weights *w)
 {
-    if (!ctx || !w) return -1;
+    if (!ctx || !w || !A || !C) return -1;
     if (K != w->K || N != w->N) return -1;
     if (w->split) {
         ROCKET_LOGE("rocket_matmul_fp16_prepacked: weight packed for the M split "
@@ -612,7 +614,7 @@ void rocket_stream_free(rocket_stream *s)
 int rocket_matmul_fp16_stream(rocket_stream *s, int M, int K, int N,
                               const _Float16 *A, const _Float16 *B, _Float16 *C)
 {
-    if (!s) return -1;
+    if (!s || !A || !B || !C) return -1;
     mm_scratch *sc = ctx_scratch(s->ctx, M, K, N, 0);
     if (!sc) return -1;
     return rkw_run(s->ctx, M, K, N, A, B, C, sc, /*rw=*/NULL, /*segs=*/NULL, 0, NULL); /* B -> re-pack */
@@ -622,13 +624,13 @@ int rocket_matmul_fp16_stream_fused(rocket_stream *s, int M, int K,
                                     const _Float16 *const *Bs, const int *Ns, int nseg,
                                     const _Float16 *A, _Float16 *C)
 {
-    if (!s || nseg < 1 || nseg > ROCKET_MAX_FUSE) return -1;
+    if (!s || !Bs || !Ns || !A || !C || nseg < 1 || nseg > ROCKET_MAX_FUSE) return -1;
 
     /* Lay the weights out contiguously along the combined N and validate. */
     mm_wt_seg segs[ROCKET_MAX_FUSE];
     int Ntot = 0;
     for (int i = 0; i < nseg; i++) {
-        if (!Bs[i] || Ns[i] <= 0) return -1;
+        if (!Bs[i] || Ns[i] <= 0 || Ns[i] > INT_MAX - Ntot) return -1;
         segs[i].Bseg = Bs[i]; segs[i].g0 = Ntot; segs[i].Nseg = Ns[i];
         Ntot += Ns[i];
     }
