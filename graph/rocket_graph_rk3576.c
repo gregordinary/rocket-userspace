@@ -47,14 +47,25 @@ static int env_on(const char *name)
     return !e || !*e || *e != '0';
 }
 
-static int cat_on(void)   { static int c = -1; if (c < 0) c = env_on("ROCKET_RK3576_NET_CAT");   return c; }
-static int catn_on(void)  { static int c = -1; if (c < 0) c = env_on("ROCKET_RK3576_NET_CATN");  return c; }
-static int tail_on(void)  { static int c = -1; if (c < 0) c = env_on("ROCKET_RK3576_NET_TAIL");  return c; }
-static int multi_on(void) { static int c = -1; if (c < 0) c = env_on("ROCKET_RK3576_NET_MULTI"); return c; }
+/* Read once into the caller's static: a planner may run on any thread, so the cache is atomic. */
+static int env_on_once(_Atomic int *cached, const char *name)
+{
+    int c = atomic_load_explicit(cached, memory_order_relaxed);
+    if (c < 0) {
+        c = env_on(name);
+        atomic_store_explicit(cached, c, memory_order_relaxed);
+    }
+    return c;
+}
+
+static int cat_on(void)   { static _Atomic int c = -1; return env_on_once(&c, "ROCKET_RK3576_NET_CAT"); }
+static int catn_on(void)  { static _Atomic int c = -1; return env_on_once(&c, "ROCKET_RK3576_NET_CATN"); }
+static int tail_on(void)  { static _Atomic int c = -1; return env_on_once(&c, "ROCKET_RK3576_NET_TAIL"); }
+static int multi_on(void) { static _Atomic int c = -1; return env_on_once(&c, "ROCKET_RK3576_NET_MULTI"); }
 
 /* ROCKET_RK3576_NET_KICK=0 is the A/B for the whole cross-layer kick: the same graph one
  * submit per layer must give byte-identical results. */
-int rocket_graph_kick_on(void) { static int c = -1; if (c < 0) c = env_on("ROCKET_RK3576_NET_KICK"); return c; }
+int rocket_graph_kick_on(void) { static _Atomic int c = -1; return env_on_once(&c, "ROCKET_RK3576_NET_KICK"); }
 #define kick_on() rocket_graph_kick_on()
 
 /* Build ONLY the run starting at this layer, leaving every other layer one submit each.

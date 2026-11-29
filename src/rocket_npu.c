@@ -489,6 +489,8 @@ int rocket_bo_ranges_supported(void)
 }
 
 static int rkt_bo_prep_wait(int fd, rocket_bo *bo, int dir, uint64_t timeout_ns);
+static int rkt_prep_ioctl(int fd, unsigned long req, void *prep);
+static int rkt_prep_spin(int fd, unsigned long req, void *prep);
 
 static uint64_t rkt_now_ns(void)
 {
@@ -508,30 +510,29 @@ static int rkt_bo_prep_ranges_wait(int fd, rocket_bo *bo, const rocket_bo_range 
     if (!n || !r || !rocket_bo_ranges_supported())
         return rkt_bo_prep_wait(fd, bo, 0, timeout_ns);
 
-    /* The same absolute-deadline conversion and the same saturation as
-     * rocket_bo_prep; see the long note there. */
+    prep.handle      = bo->handle;
+    prep.range_count = n;
+    prep.ranges      = (uint64_t)(uintptr_t)r;
+
+    /* The same spin, absolute-deadline conversion and saturation as rocket_bo_prep; see the
+     * long note there. */
     if (timeout_ns) {
+        prep.timeout_ns = 0;
+        int s = rkt_prep_spin(fd, DRM_IOCTL_ROCKET_PREP_BO_RANGES, &prep);
+        if (s) return s > 0 ? 0 : s;
+
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
         deadline = (timeout_ns > (uint64_t)(INT64_MAX - now))
                    ? INT64_MAX : now + (int64_t)timeout_ns;
     }
-    prep.handle      = bo->handle;
-    prep.range_count = n;
-    prep.ranges      = (uint64_t)(uintptr_t)r;
     prep.timeout_ns  = deadline;
-    do {
-        rc = ioctl(fd, DRM_IOCTL_ROCKET_PREP_BO_RANGES, &prep);
-    } while (rc < 0 && errno == EINTR);
-    if (rc < 0) {
-        int e = errno;
-        if (timeout_ns == 0)
-            ROCKET_LOGE("rocket_bo_prep_ranges handle=%u n=%u: %s\n",
-                        bo->handle, n, strerror(e));
-        return -e;
-    }
-    return 0;
+    rc = rkt_prep_ioctl(fd, DRM_IOCTL_ROCKET_PREP_BO_RANGES, &prep);
+    if (rc < 0 && timeout_ns == 0)
+        ROCKET_LOGE("rocket_bo_prep_ranges handle=%u n=%u: %s\n",
+                    bo->handle, n, strerror(-rc));
+    return rc;
 }
 
 /* A timed wait (timeout_ns > 0) is reported to the fence watch, the same as
@@ -802,15 +803,40 @@ void rocket_bo_free(int fd, rocket_bo *bo)
  * shared across providers — see rocket_busy_poll.h; what is specific to this
  * provider is the probe below. */
 
-/* Non-blocking completion probe: PREP_BO with a zero (=poll) deadline. Returns
- * 0 if the job's writes to this BO have landed (the BO is now CPU-synced),
- * -EBUSY if still in flight, or another negative errno on a real failure. */
-static int rkt_prep_poll(int fd, uint32_t handle)
+/* One PREP ioctl, either form, retried past signals: the kernel's wait is interruptible, and
+ * a signal is not a failure. The deadline in `prep` is absolute, so a retry resumes waiting to
+ * the same one. Returns 0 or a negative errno. */
+static int rkt_prep_ioctl(int fd, unsigned long req, void *prep)
 {
-    struct drm_rocket_prep_bo prep = { .handle = handle, .timeout_ns = 0 };
-    if (ioctl(fd, DRM_IOCTL_ROCKET_PREP_BO, &prep) < 0)
-        return -errno;
-    return 0;
+    int rc;
+    do {
+        rc = ioctl(fd, req, prep);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? -errno : 0;
+}
+
+/* Spin on the completion for the ROCKET_BUSY_POLL budget. `prep` is the caller's own PREP with
+ * a zero (= poll) deadline: the kernel answers -EBUSY while the job is in flight, and it syncs
+ * what the PREP names on every probe. The probe therefore has to be the caller's form. A
+ * whole-BO probe under a ranged wait would also invalidate lines outside the ranges.
+ *
+ * Returns 1 when the job's writes landed and the PREP is done, 0 when the budget is off or
+ * spent, and a negative errno on a real failure. */
+static int rkt_prep_spin(int fd, unsigned long req, void *prep)
+{
+    const long spin_us = rkt_busy_poll_us();
+    if (spin_us <= 0)
+        return 0;
+    const uint64_t end = rkt_now_ns() + (uint64_t)spin_us * 1000u;
+    for (;;) {
+        int r = rkt_prep_ioctl(fd, req, prep);
+        if (r == 0) return 1;
+        if (r != -EBUSY) return r;
+        if (rkt_now_ns() >= end) return 0;
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");   /* SEV/WFE hint, no scheduler give-up */
+#endif
+    }
 }
 
 static int rkt_bo_prep_wait(int fd, rocket_bo *bo, int dir, uint64_t timeout_ns)
@@ -836,24 +862,9 @@ static int rkt_bo_prep_wait(int fd, rocket_bo *bo, int dir, uint64_t timeout_ns)
      * multi-second timeout, so the overshoot is negligible). A successful probe has
      * already CPU-synced the BO, so we return straight away. */
     if (timeout_ns) {
-        long spin_us = rkt_busy_poll_us();
-        if (spin_us > 0) {
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            int64_t spin_deadline = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec
-                                    + (int64_t)spin_us * 1000;
-            for (;;) {
-                int r = rkt_prep_poll(fd, bo->handle);
-                if (r == 0) return 0;            /* completed; BO already synced */
-                if (r != -EBUSY) return r;       /* a genuine ioctl failure */
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                if ((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec >= spin_deadline)
-                    break;                       /* budget spent -> blocking wait */
-#if defined(__aarch64__)
-                __asm__ __volatile__("yield");   /* SEV/WFE hint, no scheduler give-up */
-#endif
-            }
-        }
+        struct drm_rocket_prep_bo poll = { .handle = bo->handle, .timeout_ns = 0 };
+        int s = rkt_prep_spin(fd, DRM_IOCTL_ROCKET_PREP_BO, &poll);
+        if (s) return s > 0 ? 0 : s;
     }
     int64_t deadline = 0; /* 0 -> kernel poll (drm_timeout_abs_to_jiffies(0)==0) */
     if (timeout_ns) {
@@ -880,12 +891,8 @@ static int rkt_bo_prep_wait(int fd, rocket_bo *bo, int dir, uint64_t timeout_ns)
      * SIGCHLD, a profiler's SIGALRM/SIGPROF, or a Python embedder's non-PEP-475 ioctl. The
      * deadline is ABSOLUTE, so a plain retry resumes waiting to the same deadline with no
      * recompute. (A timeout_ns==0 poll does not sleep, so it is effectively unaffected.) */
-    int rc;
-    do {
-        rc = ioctl(fd, DRM_IOCTL_ROCKET_PREP_BO, &prep);
-    } while (rc < 0 && errno == EINTR);
+    int rc = rkt_prep_ioctl(fd, DRM_IOCTL_ROCKET_PREP_BO, &prep);
     if (rc < 0) {
-        int e = errno;                       /* capture before any clobber */
         /* A timed wait (timeout_ns>0) returning -EBUSY/-ETIMEDOUT is the caller's to
          * report (it owns the retry/abort policy, e.g. the "WAIT TIMEOUT" messages).
          * A timeout_ns==0 sync (prep-for-device before a pack, or a post-wait readback
@@ -894,8 +901,8 @@ static int rkt_bo_prep_wait(int fd, rocket_bo *bo, int dir, uint64_t timeout_ns)
          * read back, an un-synced buffer (stale-data / silent-corruption). */
         if (timeout_ns == 0)
             ROCKET_LOGE("rocket_bo_prep(sync) PREP_BO handle=%u: %s\n",
-                    bo->handle, strerror(e));
-        return -e;
+                    bo->handle, strerror(-rc));
+        return rc;
     }
     return 0;
 }

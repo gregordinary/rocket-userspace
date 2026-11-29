@@ -310,10 +310,11 @@ const char *rocket_driver_name(void);
 
 /* Sets how long a blocking wait spin-polls the completion fence, in microseconds, before
  * it sleeps. It overrides `ROCKET_BUSY_POLL`, which sets the default, and `us` <= 0
- * disables the spin. It is a single-stream latency option for tiny submit-bound jobs with
- * a small output BO. Spinning occupies a CPU core, and each poll re-invalidates the output
- * BO's cache, so it helps only when that output is small. The function is mainly for
- * comparisons within one process, and `ROCKET_BUSY_POLL` is the setting for production. */
+ * disables the spin. Both are capped at one minute, and a signal does not end the spin. It
+ * is a single-stream latency option for tiny submit-bound jobs with a small output BO.
+ * Spinning occupies a CPU core, and each poll re-invalidates the output BO's cache, so it
+ * helps only when that output is small. The function is mainly for comparisons within one
+ * process, and `ROCKET_BUSY_POLL` is the setting for production. */
 void rocket_busy_poll_set_us(long us);
 
 /* ============================================================================

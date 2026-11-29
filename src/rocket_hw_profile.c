@@ -25,6 +25,7 @@
  * A profile whose datapath coverage is narrower than its machine parameters carries a
  * select_warning, logged whenever it is chosen. The RK3576 is that case today.
  */
+#include <stdatomic.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -260,10 +261,13 @@ static const struct rocket_hw_profile *rocket_hw_detect(void)
 
 const struct rocket_hw_profile *rocket_hw_current(void)
 {
-    /* Detect once. Benign race: two threads may both detect, and they compute the
-     * same pointer, so the store is idempotent. */
-    static const struct rocket_hw_profile *cached;
-    const struct rocket_hw_profile *p = cached;
-    if (!p) { p = rocket_hw_detect(); cached = p; }
+    /* Two threads may both detect; they compute the same pointer. The profiles are static
+     * constants, so nothing is published through the store but the pointer itself. */
+    static const struct rocket_hw_profile *_Atomic cached;
+    const struct rocket_hw_profile *p = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!p) {
+        p = rocket_hw_detect();
+        atomic_store_explicit(&cached, p, memory_order_relaxed);
+    }
     return p;
 }

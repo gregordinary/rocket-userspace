@@ -450,6 +450,7 @@ if(ROCKETNPU_BUILD_TESTS)
             pool_stock_kernel_gate # host-only GATE: no pool reaches a driver without the PPU completion (mock provider, no HW)
             prepacked_cost_gate    # host-only GATE: resident scratch grows with the call's rows, the pack scatters once (mock provider, no HW)
             iface_minor_trust_gate # host-only GATE: a private interface minor counts only with its patch series (no HW)
+            prep_poll_gate         # host-only GATE: the builtin provider's waits survive a signal and spin in their own form (no HW)
             rk3576_first_light     # RK3576 board: does the RK3576 emitter make the NPU compute?
             rk3576_conv_gate       # RK3576 board GATE: the int8 conv envelope + row windows + depthwise
             rk3576_conv_lib_gate   # RK3576 board GATE: the same envelope through the LIBRARY entries
@@ -604,6 +605,11 @@ if(ROCKETNPU_BUILD_TESTS)
             target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         endif()
     endforeach()
+    # The poll gate answers the builtin provider's ioctls.
+    if(TARGET prep_poll_gate)
+        target_link_options(prep_poll_gate PRIVATE -Wl,--wrap=ioctl
+                            -Wl,--wrap=rocket_sysfs_trusted_minor)
+    endif()
 
     # the RK3576 regcmd gate compiles the decoded vendor register programs in
     # (tests/data/rk3576-vendor-capture/rk3576_vendor_golden.h)
@@ -773,6 +779,11 @@ if(ROCKETNPU_BUILD_TESTS)
     # A private interface minor counts only where the series' rocket_batch_submit parameter
     # exists, against sysfs trees the test builds in a temporary directory.
     rocket_host_test(iface_minor_trust_gate)
+
+    # The builtin provider's two wait forms against ioctl answers the test scripts.
+    if(ROCKETNPU_PROVIDER STREQUAL "builtin")
+        rocket_host_test(prep_poll_gate)
+    endif()
 
     # --- the DPU LUT and elementwise ops -----------------------------------------
     rocket_npu_test(activation_lut_rocket)
