@@ -2267,14 +2267,16 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
                         ret, ki, nKt, pl->M, pl->K, N);
                 goto done;
             }
-            rocket_bo_fini(fd, dst);
+            /* No FINI_BO: the wait above invalidated dst for the CPU, and nothing on the CPU
+             * writes a partial, so there is no dirty line for a for-device sync to flush
+             * before the next step reads it. The driver keeps no ownership state either; both
+             * ioctls only wait and sync. The last step's wait leaves dst readable. */
         }
 
         /* read each tile's FINAL buffer ONCE (read ∝ M·N, independent of nKt) */
         rocket_bo *fin = bufs[(nKt - 1) & 1];
         ts = now_ms();
-        rocket_bo_prep(fd, fin, 0, 0);
-        _Float16 *ob = fin->ptr;
+        _Float16 *ob = fin->ptr;            /* the last step's wait already synced it */
         for (int gi = 0; gi < g; gi++) {
             int mi = bmi[gi], ni = bni[gi];
             int m0 = mi * Mt, Mtile = (pl->M - m0 < Mt) ? (pl->M - m0) : Mt;
@@ -2429,14 +2431,12 @@ int mm_compute_kacc_cube(int fd, const mm_plan *pl, mm_bos *b, rocket_bo *cube, 
                     ret, ki, nKt, pl->M, pl->K, N);
             goto done;
         }
-        rocket_bo_fini(fd, dst);
+        /* No FINI_BO on a partial: see mm_compute_kacc_to. */
     }
 
-    /* Leave the complete cube CPU-visible (the on-cube element-wise op reads cube->ptr).
-     * No de-tile: `cube` already holds the canonical tile cube the next matmul consumes. */
-    ts = now_ms();
-    rocket_bo_prep(fd, cube, 0, 0);
-    t_read += now_ms() - ts;
+    /* The complete cube is CPU-visible (the on-cube element-wise op reads cube->ptr): the last
+     * step wrote it and its wait synced it. No de-tile: `cube` already holds the canonical
+     * tile cube the next matmul consumes. */
 
     if (prof) {
         pthread_mutex_lock(&g_prof_mu);
