@@ -46,6 +46,27 @@ static size_t layer_stride_elems(int d, int d_ff)
          + ((size_t)d * d_ff + d);                     /* Wf2, bf2               */
 }
 
+/* A header dimension past this is not a model this library runs, and under it no size the
+ * loader computes can leave a size_t: the largest, n_layers * layer_stride_elems(d, d_ff), is
+ * below 2^52. */
+#define SIGLIP_DIM_MAX 65536
+
+/* Are the header's dimensions ones the encoder can index with? Checked on the struct, before a
+ * pointer is formed from any of them. The encoder gathers side*side patches, each ic*kh*kw
+ * pixels read out of an image_size square, into L rows of patch_dim. */
+static int siglip_dims_ok(const rocket_siglip_model *m)
+{
+    const int v[] = { m->d, m->n_layers, m->n_head, m->d_ff, m->L, m->patch_dim, m->ic,
+                      m->kh, m->kw, m->stride, m->image_size };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+        if (v[i] <= 0 || v[i] > SIGLIP_DIM_MAX) return 0;
+    const int64_t side = m->image_size / m->stride;
+    return m->d % m->n_head == 0 && side > 0 && side * side == m->L &&
+           (int64_t)m->ic * m->kh * m->kw == m->patch_dim &&
+           (side - 1) * m->stride + m->kh <= m->image_size &&
+           (side - 1) * m->stride + m->kw <= m->image_size;
+}
+
 int rocket_siglip_load(const char *path, rocket_siglip_model *m)
 {
     if (!path || !m) return -1;
@@ -66,24 +87,29 @@ int rocket_siglip_load(const char *path, rocket_siglip_model *m)
     m->ic = h[8]; m->kh = h[9]; m->kw = h[10]; m->stride = h[11]; m->image_size = h[12];
     memcpy(&m->eps, &h[13], sizeof(float));
 
-    if (m->d <= 0 || m->n_layers <= 0 || m->n_head <= 0 || m->d_ff <= 0 ||
-        m->L <= 0 || m->patch_dim <= 0 || (m->d % m->n_head)) { munmap(map, st.st_size); return -4; }
+    if (!siglip_dims_ok(m)) goto bad;
+
+    /* The blob must be exactly the size the dims imply (header + fp16 region), which is settled
+     * before any pointer into it is formed. */
+    m->layer_stride = layer_stride_elems(m->d, m->d_ff);
+    const size_t elems = (size_t)m->d * m->patch_dim + m->d + (size_t)m->L * m->d +
+                         (size_t)m->n_layers * m->layer_stride + (size_t)2 * m->d;
+    if (64 + elems * sizeof(_Float16) != m->map_size) goto bad;
 
     const _Float16 *w = (const _Float16 *)((const char *)map + 64);
     size_t off = 0;
     m->patch_W = w + off; off += (size_t)m->d * m->patch_dim;
     m->patch_b = w + off; off += m->d;
     m->pos     = w + off; off += (size_t)m->L * m->d;
-    m->layers  = w + off;
-    m->layer_stride = layer_stride_elems(m->d, m->d_ff);
-    off += (size_t)m->n_layers * m->layer_stride;
+    m->layers  = w + off; off += (size_t)m->n_layers * m->layer_stride;
     m->post_g  = w + off; off += m->d;
-    m->post_b  = w + off; off += m->d;
-
-    /* verify the blob is exactly the size the dims imply (header + fp16 region) */
-    size_t want = 64 + off * sizeof(_Float16);
-    if (want != m->map_size) { munmap(map, st.st_size); memset(m, 0, sizeof(*m)); return -4; }
+    m->post_b  = w + off;
     return 0;
+
+bad:
+    munmap(map, (size_t)st.st_size);
+    memset(m, 0, sizeof(*m));                 /* nothing left for a free to unmap again */
+    return -4;
 }
 
 void rocket_siglip_free(rocket_siglip_model *m)

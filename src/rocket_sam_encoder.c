@@ -36,6 +36,26 @@
  * SECTION — Model blob load / free
  * ==========================================================================*/
 
+/* A header dimension past this is not a model this library runs, and under it no size the
+ * loader computes can leave a size_t (the largest is a layer's few d*d terms). */
+#define SAM_DIM_MAX 65536
+
+/* Are the header's dimensions ones the encoder can index with? Checked on the struct, before a
+ * pointer is formed from any of them. The encoder gathers grid*grid patches, each ic*patch*patch
+ * pixels read out of an image_size square. */
+static int sam_dims_ok(const rocket_sam_model *m)
+{
+    const int v[] = { m->d, m->n_layers, m->n_head, m->d_ff, m->grid, m->win, m->patch, m->ic,
+                      m->neck_out, m->image_size, m->dhead, m->patch_dim };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+        if (v[i] <= 0 || v[i] > SAM_DIM_MAX) return 0;
+    return m->n_layers <= ROCKET_SAM_MAX_LAYERS && m->d % m->n_head == 0 &&
+           m->dhead == m->d / m->n_head &&
+           (int64_t)m->ic * m->patch * m->patch == m->patch_dim &&
+           (int64_t)m->grid * m->patch <= m->image_size &&
+           (int64_t)m->grid * m->grid <= SAM_DIM_MAX && (int64_t)m->win * m->win <= SAM_DIM_MAX;
+}
+
 int rocket_sam_load(const char *path, rocket_sam_model *m)
 {
     if (!path || !m) return -1;
@@ -56,11 +76,14 @@ int rocket_sam_load(const char *path, rocket_sam_model *m)
     memcpy(&m->eps, &h[11], sizeof(float));
     m->image_size = h[12]; m->dhead = h[13]; m->patch_dim = h[14];
 
-    if (m->d <= 0 || m->n_layers <= 0 || m->n_layers > ROCKET_SAM_MAX_LAYERS ||
-        m->n_head <= 0 || m->d_ff <= 0 || m->grid <= 0 || m->win <= 0 ||
-        m->dhead <= 0 || (m->d % m->n_head) || m->dhead != m->d / m->n_head ||
-        m->patch_dim != m->ic * m->patch * m->patch) { munmap(map, st.st_size); return -4; }
+    if (!sam_dims_ok(m)) goto bad;
 
+    /* The blob must be exactly the size the dims imply (header + per-layer flags + fp16
+     * region), which is settled before the flags are read or any pointer is formed. The flags
+     * choose each layer's rel-pos side, so they are read once their own bytes are known to be
+     * there. */
+    const size_t head = 64 + (size_t)m->n_layers * sizeof(int32_t);
+    if (m->map_size < head) goto bad;
     const int32_t *flags = h + 16;
     for (int l = 0; l < m->n_layers; l++) {
         m->windowed[l] = flags[l] ? 1 : 0;
@@ -68,8 +91,15 @@ int rocket_sam_load(const char *path, rocket_sam_model *m)
     }
 
     const int d = m->d, dff = m->d_ff, dh = m->dhead, no = m->neck_out, gg = m->grid * m->grid;
-    const char *base = (const char *)map + 64 + (size_t)m->n_layers * sizeof(int32_t);
-    const _Float16 *w = (const _Float16 *)base;
+    size_t elems = (size_t)d * m->patch_dim + d + (size_t)gg * d;
+    for (int l = 0; l < m->n_layers; l++)
+        elems += (size_t)2 * d + (size_t)3 * d * d + (size_t)3 * d + (size_t)d * d + d +
+                 (size_t)2 * d + (size_t)dff * d + dff + (size_t)d * dff + d +
+                 (size_t)2 * m->Sl[l] * m->Sl[l] * dh;
+    elems += (size_t)no * d + (size_t)2 * no + (size_t)no * no * 9 + (size_t)2 * no;
+    if (head + elems * sizeof(_Float16) != m->map_size) goto bad;
+
+    const _Float16 *w = (const _Float16 *)((const char *)map + head);
     size_t off = 0;
     m->patch_W = w + off; off += (size_t)d * m->patch_dim;
     m->patch_b = w + off; off += d;
@@ -88,11 +118,14 @@ int rocket_sam_load(const char *path, rocket_sam_model *m)
     m->neck_c1    = w + off; off += (size_t)no * d;
     m->neck_ln1_g = w + off; off += no;  m->neck_ln1_b = w + off; off += no;
     m->neck_c2    = w + off; off += (size_t)no * no * 3 * 3;
-    m->neck_ln2_g = w + off; off += no;  m->neck_ln2_b = w + off; off += no;
+    m->neck_ln2_g = w + off; off += no;  m->neck_ln2_b = w + off;
 
-    size_t want = 64 + (size_t)m->n_layers * sizeof(int32_t) + off * sizeof(_Float16);
-    if (want != m->map_size) { munmap(map, st.st_size); memset(m, 0, sizeof(*m)); return -4; }
     return 0;
+
+bad:
+    munmap(map, (size_t)st.st_size);
+    memset(m, 0, sizeof(*m));                 /* nothing left for a free to unmap again */
+    return -4;
 }
 
 void rocket_sam_free(rocket_sam_model *m)

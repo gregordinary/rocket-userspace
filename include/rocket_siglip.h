@@ -93,7 +93,12 @@ extern "C" {
 
 /* Maps and validates a weight blob from siglip_extract.py. Returns 0 on success and a
  * negative value on error. The error is -1 for open, -2 for mmap or size, -3 for a bad magic
- * or version, and -4 for inconsistent dimensions. */
+ * or version, and -4 for inconsistent dimensions.
+ *
+ * Every dimension must be 1 to 65536. The
+ * patch grid must be `L` patches of `patch_dim` pixels inside the image. The file must be the
+ * size the dimensions imply. On any error `*m` is zeroed, and `rocket_siglip_free()` on it
+ * does nothing. */
 int  rocket_siglip_load(const char *path, rocket_siglip_model *m);
 void rocket_siglip_free(rocket_siglip_model *m);
 
