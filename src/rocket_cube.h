@@ -22,6 +22,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* ── The cube moves are BLOCKED, not per element ─────────────────────────────────
  *
@@ -71,10 +74,29 @@
 #define MM_NO_OVERLAP
 #endif
 
+/* Four rows together: the four atoms are one 64-byte line of the cube (every granule's atom
+ * is 16 bytes), so a line is written once, whole. See cube_feat_scatter_f16. */
 #define MM_CUBE_SCATTER(DT, ST, G, IDX, slot, src, sstride, r0, c0, ROWS, COLS, CVT)     \
     do {                                                                                 \
         const int mmH_ = (ROWS), mmng_ = (COLS) / (G);                                   \
-        for (int mmh_ = 1; mmh_ <= (ROWS); mmh_++) {                                     \
+        int mmh_ = 1;                                                                    \
+        for (; mmh_ + 3 <= (ROWS); mmh_ += 4) {                                          \
+            const ST *mms_ = (src) + (size_t)((r0) + mmh_ - 1) * (size_t)(sstride) + (c0); \
+            DT *mmd_ = (DT *)(slot) + (size_t)(G) * (size_t)(mmh_ - 1);                  \
+            for (int mmg_ = 0; mmg_ < mmng_; mmg_++)                                     \
+                for (int mmr_ = 0; mmr_ < 4; mmr_++) {                                   \
+                    DT *restrict mmdg_ = mmd_ + ((size_t)mmg_ * (size_t)mmH_ + mmr_) * (G); \
+                    const ST *restrict mmsg_ = mms_ + (size_t)mmr_ * (size_t)(sstride)   \
+                                                    + (size_t)mmg_ * (G);                \
+                    MM_NO_OVERLAP                                                        \
+                    for (int mmj_ = 0; mmj_ < (G); mmj_++) mmdg_[mmj_] = CVT(mmsg_[mmj_]); \
+                }                                                                        \
+            for (int mmr_ = 0; mmr_ < 4; mmr_++)                       /* COLS%G tail */ \
+                for (int mmc_ = mmng_ * (G) + 1; mmc_ <= (COLS); mmc_++)                 \
+                    ((DT *)(slot))[IDX(mmH_, mmc_, mmh_ + mmr_)] =                       \
+                        CVT(mms_[(size_t)mmr_ * (size_t)(sstride) + mmc_ - 1]);          \
+        }                                                                                \
+        for (; mmh_ <= (ROWS); mmh_++) {                                                 \
             const ST *mms_ = (src) + (size_t)((r0) + mmh_ - 1) * (size_t)(sstride) + (c0); \
             DT *mmd_ = (DT *)(slot) + (size_t)(G) * (size_t)(mmh_ - 1);                  \
             for (int mmg_ = 0; mmg_ < mmng_; mmg_++) {                                   \
@@ -247,8 +269,13 @@ static inline void put_nib(uint8_t *buf, size_t idx, int8_t v) {
  * the caller had memset to zero immediately before. */
 static inline void i4_pack16(uint8_t *restrict d, const int8_t *restrict s)
 {
+#if defined(__aarch64__)
+    const uint8x16x2_t v = vld2q_u8((const uint8_t *)s);      /* even, odd elements */
+    vst1q_u8(d, vsliq_n_u8(vandq_u8(v.val[0], vdupq_n_u8(0xF)), v.val[1], 4));
+#else
     for (int j = 0; j < 16; j++)
         d[j] = (uint8_t)((s[2 * j] & 0xF) | ((s[2 * j + 1] & 0xF) << 4));
+#endif
 }
 
 /* packA: row-major A[m0.., k0..] -> the C2=32-nibble int4 feature cube. */
@@ -256,7 +283,18 @@ static inline void i4_feat_scatter(uint8_t *restrict slot, const int8_t *restric
                                    size_t Astride, int m0, int k0, int Mtile, int Ktile)
 {
     const int H = Mtile, ng = Ktile / 32;
-    for (int h = 1; h <= Mtile; h++) {
+    int h = 1;
+    for (; h + 3 <= Mtile; h += 4) {   /* four rows: one whole line of the cube per group */
+        const int8_t *restrict arow = A + (size_t)(m0 + h - 1) * Astride + k0;
+        for (int g = 0; g < ng; g++)
+            for (int r = 0; r < 4; r++)
+                i4_pack16(slot + (((size_t)g * H * 32 + 32 * (size_t)(h - 1 + r)) >> 1),
+                          arow + (size_t)r * Astride + (size_t)g * 32);
+        for (int r = 0; r < 4; r++)
+            for (int c = ng * 32 + 1; c <= Ktile; c++)      /* Ktile%32 tail */
+                put_nib(slot, feat_idx_i4(H, c, h + r), arow[(size_t)r * Astride + c - 1]);
+    }
+    for (; h <= Mtile; h++) {
         const int8_t *restrict arow = A + (size_t)(m0 + h - 1) * Astride + k0;
         for (int g = 0; g < ng; g++)   /* feat_idx_i4(H, 32g+1, h) = g*H*32 + 32*(h-1) */
             i4_pack16(slot + (((size_t)g * H * 32 + 32 * (size_t)(h - 1)) >> 1),
@@ -300,6 +338,204 @@ static inline size_t out_idx_i16(int H, int n, int h)  { return cube_pos(H, 4, n
 static inline size_t feat_idx_tf32(int H, int n, int h) { return cube_pos(H, 4, n - 1, h - 1); }
 static inline size_t wt_idx_tf32(int K, int n, int k)   { return tile_pos(K, 16, 16, n - 1, k - 1); }
 
+/* ── Row-major <-> cube: the feature scatter and the readbacks ─────────────────────── */
+
+/* packA scatter — the INVERSE of detile_store_f16: one row-major A[m0.., k0..] tile ->
+ * NPU input cube. For a fixed row h, group g=(c-1)/8 is 8 CONTIGUOUS fp16 in the
+ * row-major source (arow[g*8 .. +7]) AND 8 CONTIGUOUS fp16 in the cube at
+ * slot[g*H*8 + 8*(h-1) + 0..7] -> one 128-bit fp16 load -> one 128-bit fp16 store,
+ * hoisting the per-element feat_idx divide/mod out of the hot loop (it was the bulk of
+ * packA wall time). Bit-identical to the scalar
+ * slot[feat_idx(H,c,h)] = A[(m0+h-1)*Astride + (k0+c-1)] it replaces (same elements,
+ * same values), so the cosine-sim correctness matrix gates it. */
+static inline void cube_feat_scatter_f16(_Float16 *restrict slot, const _Float16 *restrict A,
+                                     size_t Astride, int m0, int k0,
+                                     int Mtile, int Ktile) {
+    const int H = Mtile;
+    int h0 = 1;
+#if defined(__aarch64__)
+    /* Four rows together: their four atoms are one 64-byte line of the cube, so each line
+     * is written once, whole. One row at a time writes a quarter of a line per group and
+     * comes back for the rest three rows later, with a group stride (H*16 bytes) that can
+     * share an L1 set with all the other groups': 1.35-2.9x this order's time on an A76 at
+     * H 32-256 [HW sweep 2026-11-30]. */
+    const int ngq = Ktile / 8;
+    for (; h0 + 3 <= Mtile; h0 += 4) {
+        const __fp16 *a = (const __fp16 *)(A + (size_t)(m0 + h0 - 1) * Astride + k0);
+        __fp16 *s = (__fp16 *)(slot + 8 * (size_t)(h0 - 1));
+        for (int q = 0; q < ngq; q++) {
+            __fp16 *d = s + (size_t)q * H * 8;
+            const __fp16 *b = a + (size_t)q * 8;
+            const float16x8_t v0 = vld1q_f16(b),               v1 = vld1q_f16(b + Astride);
+            const float16x8_t v2 = vld1q_f16(b + 2 * Astride), v3 = vld1q_f16(b + 3 * Astride);
+            vst1q_f16(d, v0);      vst1q_f16(d + 8, v1);
+            vst1q_f16(d + 16, v2); vst1q_f16(d + 24, v3);
+        }
+        for (int r = 0; r < 4; r++)               /* Ktile%8 tail */
+            for (int c = ngq * 8 + 1; c <= Ktile; c++)
+                slot[feat_idx(H, c, h0 + r)] = ((const _Float16 *)a)[(size_t)r * Astride + c - 1];
+    }
+#endif
+    for (int h = h0; h <= Mtile; h++) {
+        const _Float16 *arow = A + (size_t)(m0 + h - 1) * Astride + k0;
+        int g = 0;
+#if defined(__aarch64__)
+        _Float16 *s = slot + 8 * (size_t)(h - 1);
+        const int ng = Ktile / 8;
+        for (; g < ng; g++)
+            vst1q_f16((__fp16 *)(s + (size_t)g * H * 8),
+                      vld1q_f16((const __fp16 *)(arow + (size_t)g * 8)));
+        g *= 8;   /* columns already done = ng*8 */
+#endif
+        for (int c = g + 1; c <= Ktile; c++)   /* scalar tail (and the non-NEON build) */
+            slot[feat_idx(H, c, h)] = arow[c - 1];
+    }
+}
+
+/* One group-wise tile's readback into the fp32 accumulator: facc[m][c] += a*b*(float)v for
+ * every element of an Mtile x Ntile int32 output cube (C2=4: element (h, c) at
+ * (c/4)*H*4 + 4h + c%4). `bsg` is this tile's columns of the worker's group-major b_scale,
+ * so four adjacent columns are four adjacent floats. Per element it is the scalar loop's
+ * own arithmetic, a*b rounded and then one fused multiply-add of that into the accumulator,
+ * so the vector form writes the same bits. */
+static inline void cube_gather_acc_gw_i32(float *restrict facc, int nsub, const int32_t *restrict cube,
+                                   int H, int W, int m0, int c0, const float *restrict a_scale,
+                                   int nG, int g, const float *restrict bsg)
+{
+    const int nq = W / 4;
+    for (int h = 0; h < H; h++) {
+        const float as = a_scale[(size_t)(m0 + h) * nG + g];
+        float *restrict frow = facc + (size_t)(m0 + h) * nsub + c0;
+        const int32_t *crow = cube + 4 * (size_t)h;
+#if defined(__aarch64__)
+        const float32x4_t va = vdupq_n_f32(as);
+        for (int q = 0; q < nq; q++) {
+            const float32x4_t ab = vmulq_f32(va, vld1q_f32(bsg + 4 * q));
+            const float32x4_t v  = vcvtq_f32_s32(vld1q_s32(crow + (size_t)q * H * 4));
+            vst1q_f32(frow + 4 * q, vfmaq_f32(vld1q_f32(frow + 4 * q), ab, v));
+        }
+#else
+        for (int q = 0; q < nq; q++)
+            for (int j = 0; j < 4; j++)
+                frow[4 * q + j] += as * bsg[4 * q + j] * (float)crow[(size_t)q * H * 4 + j];
+#endif
+        for (int c = nq * 4; c < W; c++)                       /* W%4 tail */
+            frow[c] += as * bsg[c] * (float)cube[out_idx_i8(H, c + 1, h + 1)];
+    }
+}
+
+/* One per-channel tile's readback: an H x W int32 output cube (C2=4) into row-major C, whose
+ * rows are `ldc` apart. `add` adds in wrapping 32-bit arithmetic instead of storing. */
+static inline void cube_gather_i32(int32_t *restrict C, size_t ldc, const int32_t *restrict cube,
+                                   int H, int W, int add)
+{
+    const int nq = W / 4;
+    for (int h = 0; h < H; h++) {
+        uint32_t *restrict d = (uint32_t *)C + (size_t)h * ldc;
+        const uint32_t *s = (const uint32_t *)cube + 4 * (size_t)h;
+#if defined(__aarch64__)
+        if (add)
+            for (int q = 0; q < nq; q++)
+                vst1q_u32(d + 4 * q, vaddq_u32(vld1q_u32(d + 4 * q), vld1q_u32(s + (size_t)q * H * 4)));
+        else
+            for (int q = 0; q < nq; q++)
+                vst1q_u32(d + 4 * q, vld1q_u32(s + (size_t)q * H * 4));
+#else
+        for (int q = 0; q < nq; q++)
+            for (int j = 0; j < 4; j++)
+                d[4 * q + j] = (add ? d[4 * q + j] : 0u) + s[(size_t)q * H * 4 + j];
+#endif
+        for (int c = nq * 4; c < W; c++) {                     /* W%4 tail */
+            const uint32_t v = (uint32_t)cube[out_idx_i8(H, c + 1, h + 1)];
+            d[c] = (add ? d[c] : 0u) + v;
+        }
+    }
+}
+
+/* One per-channel tile's readback: an H x W int16 output cube (C2=8) added into the int64
+ * accumulator, whose rows are `ldc` apart. */
+static inline void cube_gather_acc_i16(int64_t *restrict acc, size_t ldc, const int16_t *restrict cube,
+                                int H, int W)
+{
+    const int nq = W / 8;
+    for (int h = 0; h < H; h++) {
+        int64_t *restrict d = acc + (size_t)h * ldc;
+        const int16_t *s = cube + 8 * (size_t)h;
+        for (int q = 0; q < nq; q++) {
+#if defined(__aarch64__)
+            const int16x8_t v = vld1q_s16(s + (size_t)q * H * 8);
+            const int32x4_t lo = vmovl_s16(vget_low_s16(v)), hi = vmovl_s16(vget_high_s16(v));
+            int64_t *o = d + 8 * q;
+            vst1q_s64(o,     vaddw_s32(vld1q_s64(o),     vget_low_s32(lo)));
+            vst1q_s64(o + 2, vaddw_s32(vld1q_s64(o + 2), vget_high_s32(lo)));
+            vst1q_s64(o + 4, vaddw_s32(vld1q_s64(o + 4), vget_low_s32(hi)));
+            vst1q_s64(o + 6, vaddw_s32(vld1q_s64(o + 6), vget_high_s32(hi)));
+#else
+            for (int j = 0; j < 8; j++) d[8 * q + j] += s[(size_t)q * H * 8 + j];
+#endif
+        }
+        for (int c = nq * 8; c < W; c++)                       /* W%8 tail */
+            d[c] += cube[out_idx_i4(H, c + 1, h + 1)];
+    }
+}
+
+/* One group-wise tile's readback into the fp32 accumulator: the int4 form of cube_gather_acc_gw_i32, facc[m][c] += a*b*(float)v over an int16 cube of eight-element atoms. Per
+ * element it is the scalar loop's arithmetic, a*b rounded and then one fused multiply-add of
+ * that into the accumulator, so the vector form writes the same bits. `bsg` is this tile's
+ * columns of the worker's group-major b_scale. */
+static inline void cube_gather_acc_gw_i16(float *restrict facc, int nsub, const int16_t *restrict cube,
+                                   int H, int W, int m0, int c0, const float *restrict a_scale,
+                                   int nG, int g, const float *restrict bsg)
+{
+    const int nq = W / 8;
+    for (int h = 0; h < H; h++) {
+        const float as = a_scale[(size_t)(m0 + h) * nG + g];
+        float *restrict frow = facc + (size_t)(m0 + h) * nsub + c0;
+        const int16_t *crow = cube + 8 * (size_t)h;
+#if defined(__aarch64__)
+        const float32x4_t va = vdupq_n_f32(as);
+        for (int q = 0; q < nq; q++) {
+            const int16x8_t v = vld1q_s16(crow + (size_t)q * H * 8);
+            const float32x4_t v0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v)));
+            const float32x4_t v1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v)));
+            float *f = frow + 8 * q;
+            vst1q_f32(f,     vfmaq_f32(vld1q_f32(f),     vmulq_f32(va, vld1q_f32(bsg + 8 * q)),     v0));
+            vst1q_f32(f + 4, vfmaq_f32(vld1q_f32(f + 4), vmulq_f32(va, vld1q_f32(bsg + 8 * q + 4)), v1));
+        }
+#else
+        for (int q = 0; q < nq; q++)
+            for (int j = 0; j < 8; j++)
+                frow[8 * q + j] += as * bsg[8 * q + j] * (float)crow[(size_t)q * H * 8 + j];
+#endif
+        for (int c = nq * 8; c < W; c++)                       /* W%8 tail */
+            frow[c] += as * bsg[c] * (float)cube[out_idx_i4(H, c + 1, h + 1)];
+    }
+}
+
+/* One tile's readback: an H x W fp32 output cube (C2=4) added into the double accumulator,
+ * whose rows are `ldc` apart. */
+static inline void cube_gather_acc_f32(double *restrict acc, size_t ldc, const float *restrict cube,
+                                int H, int W)
+{
+    const int nq = W / 4;
+    for (int h = 0; h < H; h++) {
+        double *restrict d = acc + (size_t)h * ldc;
+        const float *s = cube + 4 * (size_t)h;
+        for (int q = 0; q < nq; q++) {
+#if defined(__aarch64__)
+            const float32x4_t v = vld1q_f32(s + (size_t)q * H * 4);
+            double *o = d + 4 * q;
+            vst1q_f64(o,     vaddq_f64(vld1q_f64(o),     vcvt_f64_f32(vget_low_f32(v))));
+            vst1q_f64(o + 2, vaddq_f64(vld1q_f64(o + 2), vcvt_high_f64_f32(v)));
+#else
+            for (int j = 0; j < 4; j++) d[4 * q + j] += (double)s[(size_t)q * H * 4 + j];
+#endif
+        }
+        for (int c = nq * 4; c < W; c++)                       /* W%4 tail */
+            d[c] += (double)cube[out_idx_i16(H, c + 1, h + 1)];
+    }
+}
+
 /* ── Planes <-> one channel group of a cube ───────────────────────────────────────
  *
  * A conv entry's tensors are PLANES, [C][H*W], and a cube group holds G channels of every
@@ -314,7 +550,6 @@ static inline size_t wt_idx_tf32(int K, int n, int k)   { return tile_pos(K, 16,
  * on the way in and not read on the way out. `npix` pixels are moved, starting at pixel
  * 0 of each plane and of the group. Same bytes as the per-channel loop by construction. */
 #if defined(__aarch64__)
-#include <arm_neon.h>
 static inline void rc_tr16x16_u8(uint8x16_t v[16])
 {
 #pragma GCC unroll 4

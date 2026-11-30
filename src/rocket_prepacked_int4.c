@@ -56,6 +56,7 @@ typedef struct {
     void   *submit_dt;                       /* resident drm_rocket_task[] submit scratch */
     int64_t *acc;                            /* M*nsub (per-channel/raw-int32 path) */
     float   *facc;                           /* M*nsub (group-wise fp32 path) */
+    float   *bsT;                            /* nG*nsub: the call's b_scale slice, group-major */
     int *bm0, *bn0, *bMtile, *bNtile, *bki;  /* bki = a tile's K-group index (group-wise) */
     size_t *boff;
 } rk4_worker;
@@ -112,7 +113,7 @@ rocket_i4_ctx *rocket_i4_ctx_create(int nthreads) {
 static void rk4_worker_free(int fd, rk4_worker *w) {
     rocket_bo_free(fd, &w->guard);  rocket_bo_free(fd, &w->regcmd);
     rocket_bo_free(fd, &w->in_all); rocket_bo_free(fd, &w->out_all);
-    free(w->tasks); free(w->submit_dt); free(w->acc); free(w->facc);
+    free(w->tasks); free(w->submit_dt); free(w->acc); free(w->facc); free(w->bsT);
     free(w->bm0); free(w->bn0); free(w->bMtile); free(w->bNtile); free(w->bki); free(w->boff);
 }
 
@@ -187,6 +188,7 @@ static int rk4_worker_alloc(int fd, rk4_worker *w, int M, int tileM, int K, int 
     ret |= rocket_bo_alloc(fd, rc_sz,  &w->regcmd);
     ret |= rocket_bo_alloc(fd, in_sz,  &w->in_all);
     ret |= rocket_bo_alloc(fd, out_sz, &w->out_all);
+    if (!ret) ret |= rkt_out_fresh(fd, &w->out_all);
     if (ret) { ROCKET_LOGE("rk4_worker_alloc: scratch BO alloc failed\n"); goto fail; }
     {
         rocket_bo *const chk[] = { &w->in_all, &w->out_all, &w->regcmd };
@@ -199,12 +201,13 @@ static int rk4_worker_alloc(int fd, rk4_worker *w, int M, int tileM, int K, int 
     if (rocket_bo_fini(fd, &w->in_all) != 0) goto fail;
     w->tasks  = malloc(I4_BATCH * sizeof(*w->tasks));
     w->submit_dt = malloc(rocket_submit_scratch_size(I4_BATCH));  /* reused every submit; no per-job calloc */
-    if (group > 0) { w->facc = malloc((size_t)M * nsub * sizeof(float));   w->bki = malloc(I4_BATCH * sizeof(int)); }
+    if (group > 0) { w->facc = malloc((size_t)M * nsub * sizeof(float));   w->bki = malloc(I4_BATCH * sizeof(int));
+                     w->bsT  = malloc((size_t)(K / group) * nsub * sizeof(float)); }
     else             w->acc  = malloc((size_t)M * nsub * sizeof(int64_t));
     w->bm0    = malloc(I4_BATCH * sizeof(int));   w->bn0    = malloc(I4_BATCH * sizeof(int));
     w->bMtile = malloc(I4_BATCH * sizeof(int));   w->bNtile = malloc(I4_BATCH * sizeof(int));
     w->boff   = malloc(I4_BATCH * sizeof(size_t));
-    if (!w->tasks || !w->submit_dt || (group > 0 ? (!w->facc || !w->bki) : !w->acc) ||
+    if (!w->tasks || !w->submit_dt || (group > 0 ? (!w->facc || !w->bki || !w->bsT) : !w->acc) ||
         !w->bm0 || !w->bn0 || !w->bMtile || !w->bNtile || !w->boff) {
         ROCKET_LOGE("rk4_worker_alloc: host scratch alloc failed\n"); goto fail;
     }
@@ -430,7 +433,7 @@ static void *rk4_thread(void *a) {
      * (tests/int8_chain_probe), but this path writes int16 through its own output
      * stage, and no int4 chain has been scored against a CPU model. Gapped still
      * batches into one ioctl (lever 1). See rocket_prepacked_int8.c. */
-    int chained = 0;
+    const int chained = 0;
     (void)rkt_chain_enabled;
     int total = nMt * nNt * nKt, done_tiles = 0, nb = 0;
     for (int mi = 0; mi < nMt; mi++) {
@@ -465,9 +468,7 @@ static void *rk4_thread(void *a) {
                 if (nb == I4_BATCH || done_tiles == total) {
                     /* Seal the chain then flush regcmd + ready output before submit. */
                     rkt_chain_seal(chained, &w->regcmd, nb, tasks[0].regcmd_count);
-                    if ((t->ret = rocket_bo_fini(fd, &w->regcmd))   != 0) return NULL;
-                    if ((t->ret = rocket_bo_prep(fd, &w->out_all, 1, 0)) != 0) return NULL;
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all))  != 0) return NULL;
+                    if ((t->ret = rkt_out_handoff(fd, &w->regcmd)) != 0) return NULL;
                     uint32_t in_h[]  = { w->in_all.handle, t->wt->handle, w->regcmd.handle };
                     uint32_t out_h[] = { w->out_all.handle };
                     if ((t->ret = rocket_submit_tasks_pre(fd, w->submit_dt, tasks, nb, in_h, 3, out_h, 1, 0)) != 0) return NULL;
@@ -479,13 +480,10 @@ static void *rk4_thread(void *a) {
                     int16_t *ob = (int16_t *)w->out_all.ptr;
                     for (int j = 0; j < nb; j++) {
                         int16_t *slot = ob + w->boff[j];
-#define MM_ACC_(h_, nn_, v_) \
-    (acc[(size_t)(w->bm0[j] + (h_) - 1) * nsub + (w->bn0[j] + (nn_) - 1)] += (int64_t)(v_))
-                        MM_CUBE_GATHER(int16_t, 8, out_idx_i4, slot,
-                                       w->bMtile[j], w->bNtile[j], MM_ACC_);
-#undef MM_ACC_
+                        cube_gather_acc_i16(acc + (size_t)w->bm0[j] * nsub + w->bn0[j], (size_t)nsub,
+                                     slot, w->bMtile[j], w->bNtile[j]);
                     }
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all)) != 0) return NULL;
+                    /* No FINI_BO: the host only read out_all (rkt_out_handoff). */
                     nb = 0;
                 }
             }
@@ -577,13 +575,16 @@ static void *rk4_thread_gw(void *a) {
 
     float *facc = w->facc;
     memset(facc, 0, (size_t)M * nsub * sizeof(float));
+    for (int g = 0; g < nG; g++)             /* b_scale is [N][nG]; the readback wants [nG][nsub] */
+        for (int n = 0; n < nsub; n++)
+            w->bsT[(size_t)g * nsub + n] = t->b_scale[(size_t)(w->n0 + n) * nG + g];
     uint64_t npu_regs[256] = {0};
     rocket_task_desc *tasks = w->tasks;
     /* Contiguous chaining stays off. The int8 matmul chains bit-exactly
      * (tests/int8_chain_probe), but this path writes int16 through its own output
      * stage, and no int4 chain has been scored against a CPU model. Gapped still
      * batches into one ioctl (lever 1). See rocket_prepacked_int8.c. */
-    int chained = 0;
+    const int chained = 0;
     (void)rkt_chain_enabled;
     int total = nMt * nNt * nKt, done_tiles = 0, nb = 0;
     for (int mi = 0; mi < nMt; mi++) {
@@ -619,9 +620,7 @@ static void *rk4_thread_gw(void *a) {
                 if (nb == I4_BATCH || done_tiles == total) {
                     /* Seal the chain then flush regcmd + ready output before submit. */
                     rkt_chain_seal(chained, &w->regcmd, nb, tasks[0].regcmd_count);
-                    if ((t->ret = rocket_bo_fini(fd, &w->regcmd))   != 0) return NULL;
-                    if ((t->ret = rocket_bo_prep(fd, &w->out_all, 1, 0)) != 0) return NULL;
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all))  != 0) return NULL;
+                    if ((t->ret = rkt_out_handoff(fd, &w->regcmd)) != 0) return NULL;
                     uint32_t in_h[]  = { w->in_all.handle, t->wt->handle, w->regcmd.handle };
                     uint32_t out_h[] = { w->out_all.handle };
                     if ((t->ret = rocket_submit_tasks_pre(fd, w->submit_dt, tasks, nb, in_h, 3, out_h, 1, 0)) != 0) return NULL;
@@ -634,26 +633,18 @@ static void *rk4_thread_gw(void *a) {
                     for (int j = 0; j < nb; j++) {
                         int16_t *slot = ob + w->boff[j];
                         int g = w->bki[j];                       /* this tile's K-group */
-#define MM_ACC_(h_, nn_, v_) do {                                                  \
-    size_t mrow_ = (size_t)(w->bm0[j] + (h_) - 1);                                 \
-    int ncol_loc_ = w->bn0[j] + (nn_) - 1;   /* within this worker's N-slice */    \
-    int ncol_ = w->n0 + ncol_loc_;           /* global N index (b_scale)     */    \
-    facc[mrow_ * nsub + ncol_loc_] += t->a_scale[mrow_ * nG + g] *                 \
-        t->b_scale[(size_t)ncol_ * nG + g] * (float)(v_);                          \
-} while (0)
-                        MM_CUBE_GATHER(int16_t, 8, out_idx_i4, slot,
-                                       w->bMtile[j], w->bNtile[j], MM_ACC_);
-#undef MM_ACC_
+                        cube_gather_acc_gw_i16(facc, nsub, slot, w->bMtile[j], w->bNtile[j],
+                                        w->bm0[j], w->bn0[j], t->a_scale, nG, g,
+                                        w->bsT + (size_t)g * nsub + w->bn0[j]);
                     }
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all)) != 0) return NULL;
+                    /* No FINI_BO: the host only read out_all (rkt_out_handoff). */
                     nb = 0;
                 }
             }
         }
     }
     for (int m = 0; m < M; m++)
-        for (int n = 0; n < nsub; n++)
-            t->Cf[(size_t)m * t->N + (w->n0 + n)] = facc[(size_t)m * nsub + n];
+        memcpy(t->Cf + (size_t)m * t->N + w->n0, facc + (size_t)m * nsub, (size_t)nsub * sizeof(float));
     return NULL;
 }
 

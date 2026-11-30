@@ -75,4 +75,21 @@ int rocket_op_submit_one_flags(int fd, const char *who,
  * skipped, so a caller can pass its whole set. */
 int rocket_op_iova_overflow(const char *who, rocket_bo *const *bos, int n);
 
+/* Sync a newly allocated output BO once both ways, so it enters its first job with no dirty
+ * line. An output BO the host only ever reads needs no other sync than its job's wait: PREP_BO
+ * waits and invalidates, nothing on the CPU writes a line, and the driver keeps no ownership
+ * state (both ioctls only wait and sync). A BO the CPU writes -- a pattern fill, an in-place
+ * activation -- is not one of these. Returns 0, or a sync's error. */
+static inline int rkt_out_fresh(int fd, rocket_bo *bo)
+{
+    int rc = rocket_bo_prep(fd, bo, 1, 0);
+    return rc != 0 ? rc : rocket_bo_fini(fd, bo);
+}
+
+/* Before a job over such an output BO: flush its regcmd, and nothing else. */
+static inline int rkt_out_handoff(int fd, rocket_bo *regcmd)
+{
+    return rocket_bo_fini(fd, regcmd);
+}
+
 #endif /* ROCKET_OP_H */

@@ -118,6 +118,7 @@ static int bfs_bos_alloc(int fd, const bfs_plan *pl, bfs_bos *b)
     ret |= rocket_bo_alloc(fd, in_sz,  &b->in_all);
     ret |= rocket_bo_alloc(fd, wt_sz,  &b->wt_all);
     ret |= rocket_bo_alloc(fd, out_sz, &b->out_all);
+    if (!ret) ret |= rkt_out_fresh(fd, &b->out_all);
     if (ret) { ROCKET_LOGE("bf16_stream: BO alloc failed\n"); goto fail; }
     {
         rocket_bo *const chk[] = { &b->in_all, &b->wt_all, &b->out_all, &b->regcmd };
@@ -250,10 +251,7 @@ static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *C, size_t 
                 nb++; done++;
 
                 if (nb == BFS_BATCH || done == total) {
-                    if (rocket_bo_fini(fd, &b->regcmd) != 0 ||
-                        rocket_bo_prep(fd, &b->out_all, 1, 0) != 0 ||
-                        rocket_bo_fini(fd, &b->out_all) != 0)
-                        return ROCKET_E_DEVICE;
+                    if (rkt_out_handoff(fd, &b->regcmd) != 0) return ROCKET_E_DEVICE;
 
                     uint32_t in_h[]  = { b->in_all.handle, b->wt_all.handle, b->regcmd.handle };
                     uint32_t out_h[] = { b->out_all.handle };
@@ -268,13 +266,10 @@ static int bfs_compute(int fd, const bfs_plan *pl, bfs_bos *b, float *C, size_t 
                     float *ob = (float *)b->out_all.ptr;
                     for (int j = 0; j < nb; j++) {
                         float *slot = ob + b->boff[j];
-#define MM_ACC_(h_, nn_, v_) \
-    (b->acc[(size_t)(b->bm0[j] + (h_) - 1) * N + (b->bn0[j] + (nn_) - 1)] += (double)(v_))
-                        MM_CUBE_GATHER(float, 4, out_idx_i16, slot,
-                                       b->bMtile[j], b->bNtile[j], MM_ACC_);
-#undef MM_ACC_
+                        cube_gather_acc_f32(b->acc + (size_t)b->bm0[j] * N + b->bn0[j], (size_t)N,
+                                     slot, b->bMtile[j], b->bNtile[j]);
                     }
-                    rocket_bo_fini(fd, &b->out_all);
+                    /* No FINI_BO: the host only read out_all (rkt_out_handoff). */
                     nb = 0;
                 }
             }

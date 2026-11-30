@@ -259,6 +259,7 @@ static int rki_worker_alloc(int fd, rki_worker *w, int M, int tileM, int K, int 
     ret |= rocket_bo_alloc(fd, rc_sz,  &w->regcmd);
     ret |= rocket_bo_alloc(fd, in_sz,  &w->in_all);
     ret |= rocket_bo_alloc(fd, out_sz, &w->out_all);
+    if (!ret) ret |= rkt_out_fresh(fd, &w->out_all);
     if (ret) { ROCKET_LOGE("rki_worker_alloc: scratch BO alloc failed\n"); goto fail; }
     {
         rocket_bo *const chk[] = { &w->in_all, &w->out_all, &w->regcmd };
@@ -584,38 +585,6 @@ static double rki_now_ms(void)
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-/* One group-wise tile's readback into the fp32 accumulator: facc[m][c] += a*b*(float)v for
- * every element of an Mtile x Ntile int32 output cube (C2=4: element (h, c) at
- * (c/4)*H*4 + 4h + c%4). `bsg` is this tile's columns of the worker's group-major b_scale,
- * so four adjacent columns are four adjacent floats. Per element it is the scalar loop's
- * own arithmetic, a*b rounded and then one fused multiply-add of that into the accumulator,
- * so the vector form writes the same bits. */
-static inline void rki_acc_gw_tile(float *restrict facc, int nsub, const int32_t *restrict cube,
-                                   int H, int W, int m0, int c0, const float *restrict a_scale,
-                                   int nG, int g, const float *restrict bsg)
-{
-    const int nq = W / 4;
-    for (int h = 0; h < H; h++) {
-        const float as = a_scale[(size_t)(m0 + h) * nG + g];
-        float *restrict frow = facc + (size_t)(m0 + h) * nsub + c0;
-        const int32_t *crow = cube + 4 * (size_t)h;
-#if defined(__aarch64__)
-        const float32x4_t va = vdupq_n_f32(as);
-        for (int q = 0; q < nq; q++) {
-            const float32x4_t ab = vmulq_f32(va, vld1q_f32(bsg + 4 * q));
-            const float32x4_t v  = vcvtq_f32_s32(vld1q_s32(crow + (size_t)q * H * 4));
-            vst1q_f32(frow + 4 * q, vfmaq_f32(vld1q_f32(frow + 4 * q), ab, v));
-        }
-#else
-        for (int q = 0; q < nq; q++)
-            for (int j = 0; j < 4; j++)
-                frow[4 * q + j] += as * bsg[4 * q + j] * (float)crow[(size_t)q * H * 4 + j];
-#endif
-        for (int c = nq * 4; c < W; c++)                       /* W%4 tail */
-            frow[c] += as * bsg[c] * (float)cube[out_idx_i8(H, c + 1, h + 1)];
-    }
-}
-
 static void *rki_thread(void *a)
 {
     rki_arg *t = (rki_arg *)a;
@@ -677,17 +646,13 @@ static void *rki_thread(void *a)
     /* Submit layout. The resident int8 path batches a job's tiles into ONE ioctl
      * (lever 1, the submit-overhead win), and each gapped task is a separate HW kick.
      *
-     * Contiguous CHAINING (lever 2: one kick and one IRQ for the whole batch) stays off
-     * here, and the reason is not a hardware bound. Independent int8 x int8 -> int32
-     * tasks self-chained into one kick compute bit-exactly against a CPU model, one NPU
-     * interrupt per kick (tests/int8_chain_probe: 4 tasks of 64x256x64 and 8 of
-     * 128x1024x128, RK3588, rocket 1.3.0, 2026-09-25). The first-tile-exact,
-     * rest-garbage result this path once cited was scored against a device oracle whose
-     * gapped multi-task jobs ran under the kernel's old global batching parameter, which
-     * garbled exactly those jobs. Chaining this path is a lever to gate on its own tiles
-     * and price, not a correctness fix. */
-    int chained = 0;   /* not gated on this path yet; gapped batch = lever 1 only */
-    (void)rkt_chain_enabled;
+     * Contiguous CHAINING (lever 2: one kick and one IRQ for the whole batch) stays off here.
+     * Independent int8 x int8 -> int32 tasks self-chained into one kick compute bit-exactly
+     * against a CPU model (tests/int8_chain_probe, RK3588, rocket 1.3.0, 2026-09-25), but on
+     * this path the chained batch prefilled Llama-3.2-3B W8A8 at 1.001x the gapped one over
+     * three rotated pairs, and the group-wise int4 path's W4A4 at 1.005x [HW sweep
+     * 2026-11-30]: the per-task completion is not what these paths wait on. */
+    const int chained = 0;
 
     int total = nMt * nNt * nKt, done_tiles = 0, nb = 0;
     for (int mi = 0; mi < nMt; mi++) {
@@ -736,9 +701,7 @@ static void *rki_thread(void *a)
                      * invalidated output BO would silently corrupt the result). */
                     rkt_chain_seal(chained, &w->regcmd, nb, tasks[0].regcmd_count);
                     if (prof) t0 = rki_now_ms();
-                    if ((t->ret = rocket_bo_fini(fd, &w->regcmd))   != 0) return NULL;
-                    if ((t->ret = rocket_bo_prep(fd, &w->out_all, 1, 0)) != 0) return NULL;
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all))  != 0) return NULL;
+                    if ((t->ret = rkt_out_handoff(fd, &w->regcmd)) != 0) return NULL;
                     if (prof) t_sync += rki_now_ms() - t0;
 
                     uint32_t in_h[]  = { w->in_all.handle, t->wt->handle, w->regcmd.handle };
@@ -764,26 +727,16 @@ static void *rki_thread(void *a)
                         int32_t *restrict slot = ob + w->boff[j];
                         if (gw) {
                             int g = w->bg[j];                    /* this tile's K-group */
-                            rki_acc_gw_tile(facc, nsub, slot, w->bMtile[j], w->bNtile[j],
+                            cube_gather_acc_gw_i32(facc, nsub, slot, w->bMtile[j], w->bNtile[j],
                                             w->bm0[j], w->bn0[j], t->a_scale, nG, g,
                                             w->bsT + (size_t)g * nsub + w->bn0[j]);
-                        } else if (w->bg[j] == 0) {         /* first K tile: assign */
-                            int32_t *restrict cj = t->C + (size_t)w->bm0[j] * N
-                                                 + (size_t)(w->n0 + w->bn0[j]);
-#define MM_ACC_(h_, nn_, v_) (cj[(size_t)((h_) - 1) * N + ((nn_) - 1)] = (v_))
-                            MM_CUBE_GATHER(int32_t, 4, out_idx_i8, slot,
-                                           w->bMtile[j], w->bNtile[j], MM_ACC_);
-#undef MM_ACC_
-                        } else {                              /* later K tiles: wrapping add */
-                            uint32_t *restrict cj = (uint32_t *)t->C + (size_t)w->bm0[j] * N
-                                                  + (size_t)(w->n0 + w->bn0[j]);
-#define MM_ACC_(h_, nn_, v_) (cj[(size_t)((h_) - 1) * N + ((nn_) - 1)] += (uint32_t)(v_))
-                            MM_CUBE_GATHER(int32_t, 4, out_idx_i8, slot,
-                                           w->bMtile[j], w->bNtile[j], MM_ACC_);
-#undef MM_ACC_
+                        } else {                    /* first K tile assigns, later ones add */
+                            cube_gather_i32(t->C + (size_t)w->bm0[j] * N + (size_t)(w->n0 + w->bn0[j]),
+                                            (size_t)N, slot, w->bMtile[j], w->bNtile[j],
+                                            w->bg[j] != 0);
                         }
                     }
-                    if ((t->ret = rocket_bo_fini(fd, &w->out_all)) != 0) return NULL;
+                    /* No FINI_BO: the host only read out_all (rkt_out_handoff). */
                     if (prof) t_read += rki_now_ms() - t0;
                     nb = 0;
                 }
@@ -794,8 +747,7 @@ static void *rki_thread(void *a)
     /* scatter this worker's column slice into the full output (the direct path wrote it). */
     if (prof) t0 = rki_now_ms();
     for (int m = 0; !direct && m < M; m++)
-        for (int n = 0; n < nsub; n++)
-            t->Cf[(size_t)m * N + (w->n0 + n)] = facc[(size_t)m * nsub + n];
+        memcpy(t->Cf + (size_t)m * N + w->n0, facc + (size_t)m * nsub, (size_t)nsub * sizeof(float));
 
     if (prof) {
         t_read += rki_now_ms() - t0;      /* the de-scatter is part of the readback */
