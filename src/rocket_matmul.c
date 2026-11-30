@@ -500,7 +500,7 @@ static inline void narrow_f32_to_f16(_Float16 *restrict C, const float *restrict
  * multiple of 16 (N%16==0) so Ntile is always %8 — the scalar tail is a safety net, not
  * the steady state. Bit-identical to the scalar `C[..] = slot[feat_idx(Mtile,nn,h)]` it
  * replaces (same elements, same order), so the cosine-sim matrix + mm_nt_det gate it. */
-static inline void detile_store_f16(_Float16 *restrict C, int N,
+static inline void detile_store_f16(_Float16 *restrict C, size_t N,
                                     const _Float16 *restrict slot,
                                     int m0, int n0, int Mtile, int Ntile) {
     const int H = Mtile;
@@ -517,6 +517,61 @@ static inline void detile_store_f16(_Float16 *restrict C, int N,
 #endif
         for (int nn = g + 1; nn <= Ntile; nn++)   /* scalar tail (and the non-NEON build) */
             C[(size_t)(m0 + h - 1) * N + (n0 + nn - 1)] = slot[feat_idx(H, nn, h)];
+    }
+}
+
+/* detile_store_f16 into an fp32 sink: the tile's columns start at sink column `gc`, and each
+ * element is widened and scaled by its row's scale, so the caller's fp16 C and the pass that
+ * widens it are both gone. Tiles and destinations start on multiples of 16 columns, so a group
+ * of 8 never straddles two destinations; the element loop covers anything else. */
+static void detile_store_f32(const mm_f32_sink *k, int gc, const _Float16 *restrict slot,
+                             int m0, int Mtile, int Ntile)
+{
+    const int H = Mtile;
+    const int rows = k->m_live - m0 < Mtile ? k->m_live - m0 : Mtile;
+    int base = 0;
+    for (int i = 0; i < k->nd; i++) {
+        const rocket_f32_dst *d = &k->d[i];
+        const int lo = gc > base ? gc : base;
+        const int hi = gc + Ntile < base + d->N ? gc + Ntile : base + d->N;
+        if (lo < hi) {
+            const int c0 = lo - gc, cn = hi - lo;             /* the tile's columns c0 .. c0+cn */
+            for (int h = 0; h < rows; h++) {
+                float *o = d->C + (size_t)(m0 + h) * d->ldc + (lo - base);
+                const float sc = k->scale[m0 + h];
+                int c = 0;
+#ifdef ROCKET_HAVE_NEON
+                if (c0 % 8 == 0) {
+                    const __fp16 *s = (const __fp16 *)(slot + (size_t)(c0 / 8) * H * 8 + 8 * (size_t)h);
+                    const float32x4_t vs = vdupq_n_f32(sc);
+                    for (; c + 8 <= cn; c += 8) {
+                        const float16x8_t v = vld1q_f16(s + (size_t)(c / 8) * H * 8);
+                        vst1q_f32(o + c,     vmulq_f32(vcvt_f32_f16(vget_low_f16(v)), vs));
+                        vst1q_f32(o + c + 4, vmulq_f32(vcvt_f32_f16(vget_high_f16(v)), vs));
+                    }
+                }
+#endif
+                for (; c < cn; c++) o[c] = (float)slot[feat_idx(H, c0 + c + 1, h + 1)] * sc;
+            }
+        }
+        base += d->N;
+    }
+}
+
+void mm_f32_sink_rows(const mm_f32_sink *k, int gn0, const _Float16 *C, int M, int N)
+{
+    const int rows = k->m_live < M ? k->m_live : M;
+    int base = 0;
+    for (int i = 0; i < k->nd; i++) {
+        const rocket_f32_dst *d = &k->d[i];
+        const int lo = gn0 > base ? gn0 : base;
+        const int hi = gn0 + N < base + d->N ? gn0 + N : base + d->N;
+        for (int m = 0; lo < hi && m < rows; m++) {
+            float *o = d->C + (size_t)m * d->ldc + (lo - base);
+            const _Float16 *s = C + (size_t)m * N + (lo - gn0);
+            for (int n = 0; n < hi - lo; n++) o[n] = (float)s[n] * k->scale[m];
+        }
+        base += d->N;
     }
 }
 
@@ -2015,8 +2070,9 @@ done:
  * Tiles are processed in groups of <=BATCH so the regcmd BO and the two ping-pong
  * BOs stay bounded. Any M tile accumulates: the EW read's surface stride is the
  * partial's own, M (gen_gemm_fp16). ==========*/
-static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
-                              size_t ldc_planes, double t_pack)
+static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size_t ldc,
+                              size_t ldc_planes, const mm_f32_sink *sink, int gn0,
+                              double t_pack)
 {
     const int N = pl->N;
     const int Mt = pl->Mt, Kt = pl->Kt, Nt = pl->Nt;
@@ -2193,10 +2249,10 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
                 int m0 = mi * Mt, Mtile = (pl->M - m0 < Mt) ? (pl->M - m0) : Mt;
                 int n0 = ni * Nt, Ntile = (N - n0 < Nt) ? (N - n0) : Nt;
                 _Float16 *slot = ob + (size_t)gi * out_slot;
-                if (ldc_planes) detile_planes_f16(C, ldc_planes, slot, m0, n0, Mtile, Ntile);
-                else            detile_store_f16(C, N, slot, m0, n0, Mtile, Ntile);
+                if (sink)            detile_store_f32(sink, gn0 + n0, slot, m0, Mtile, Ntile);
+                else if (ldc_planes) detile_planes_f16(C, ldc_planes, slot, m0, n0, Mtile, Ntile);
+                else                 detile_store_f16(C, ldc, slot, m0, n0, Mtile, Ntile);
             }
-            rocket_bo_fini(fd, fin);
             t_read += now_ms() - ts;
         }
         goto kacc_profile;
@@ -2292,10 +2348,10 @@ static int mm_compute_kacc_to(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C,
             int m0 = mi * Mt, Mtile = (pl->M - m0 < Mt) ? (pl->M - m0) : Mt;
             int n0 = ni * Nt, Ntile = (N - n0 < Nt) ? (N - n0) : Nt;
             _Float16 *slot = ob + (size_t)gi * out_slot;
-            if (ldc_planes) detile_planes_f16(C, ldc_planes, slot, m0, n0, Mtile, Ntile);
-            else            detile_store_f16(C, N, slot, m0, n0, Mtile, Ntile);
+            if (sink)            detile_store_f32(sink, gn0 + n0, slot, m0, Mtile, Ntile);
+            else if (ldc_planes) detile_planes_f16(C, ldc_planes, slot, m0, n0, Mtile, Ntile);
+            else                 detile_store_f16(C, ldc, slot, m0, n0, Mtile, Ntile);
         }
-        rocket_bo_fini(fd, fin);
         t_read += now_ms() - ts;
     }
 
@@ -2318,14 +2374,26 @@ done:
 
 int mm_compute_kacc(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, double t_pack)
 {
-    return mm_compute_kacc_to(fd, pl, b, C, 0, t_pack);
+    return mm_compute_kacc_to(fd, pl, b, C, (size_t)pl->N, 0, NULL, 0, t_pack);
+}
+
+int mm_compute_kacc_ldc(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size_t ldc,
+                        double t_pack)
+{
+    return mm_compute_kacc_to(fd, pl, b, C, ldc, 0, NULL, 0, t_pack);
+}
+
+int mm_compute_kacc_f32(int fd, const mm_plan *pl, mm_bos *b, const mm_f32_sink *sink, int gn0,
+                        double t_pack)
+{
+    return mm_compute_kacc_to(fd, pl, b, NULL, 0, 0, sink, gn0, t_pack);
 }
 
 int mm_compute_kacc_planes(int fd, const mm_plan *pl, mm_bos *b, _Float16 *Ct, size_t ldc,
                            double t_pack)
 {
     if (!ldc) return -1;
-    return mm_compute_kacc_to(fd, pl, b, Ct, ldc, t_pack);
+    return mm_compute_kacc_to(fd, pl, b, Ct, 0, ldc, NULL, 0, t_pack);
 }
 
 /* Cross-op KACC compute: same NPU-side fp16 K-accumulation as mm_compute_kacc, but the
@@ -2728,6 +2796,10 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
         return (gi == ROCKET_E_DEVICE || gw == ROCKET_E_DEVICE || go == ROCKET_E_DEVICE)
                ? ROCKET_E_DEVICE : ROCKET_E_NOMEM;
     }
+    if (!Crm && go > 0 && rkt_out_fresh(fd, &b->out_all) != 0) {
+        b->prezeroed = 0;
+        return ROCKET_E_DEVICE;
+    }
 
     /* With one K tile every output element comes from exactly one tile, already narrowed to
      * fp16 by the NPU, so it is de-tiled straight into C. Otherwise per-item fp32
@@ -2749,10 +2821,6 @@ static int mm_batch_run(rocket_mm_batch *b, int M, int K, int N, int nbatch,
         memset(b->acc, 0, acc_n * sizeof(float));
         t_acc += now_ms() - ts;
         acc = b->acc;
-    }
-    if (!Crm && go > 0 && rkt_out_fresh(fd, &b->out_all) != 0) {
-        b->prezeroed = 0;
-        return ROCKET_E_DEVICE;
     }
 
     /* Skip the full-BO zero whenever the layout repeats and the BOs were not just

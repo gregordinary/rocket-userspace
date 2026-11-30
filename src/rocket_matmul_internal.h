@@ -255,6 +255,27 @@ int mm_compute(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, double t_pack)
  * sum). */
 int mm_compute_kacc(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, double t_pack);
 
+/* The same with C's rows `ldc` elements apart (ldc >= the plan's N), so a worker can write its
+ * column slice of a wider C in place. */
+int mm_compute_kacc_ldc(int fd, const mm_plan *pl, mm_bos *b, _Float16 *C, size_t ldc,
+                        double t_pack);
+
+/* An fp32 destination for a matmul's output: the columns, in order, belong to `nd`
+ * destinations, and row m of every one is scaled by scale[m]. Rows past m_live are not
+ * written. The value is exactly (float)(the fp16 output) * scale[m]. */
+typedef struct {
+    const rocket_f32_dst *d;
+    int nd;
+    int m_live;
+    const float *scale;
+} mm_f32_sink;
+
+/* mm_compute_kacc into a sink. `gn0` is the plan's first column among the sink's. */
+int mm_compute_kacc_f32(int fd, const mm_plan *pl, mm_bos *b, const mm_f32_sink *sink, int gn0,
+                        double t_pack);
+/* A dense [M][N] fp16 result, whose columns start at `gn0`, into a sink. */
+void mm_f32_sink_rows(const mm_f32_sink *sink, int gn0, const _Float16 *C, int M, int N);
+
 /* The CHANNEL-PLANES forms of mm_compute / mm_compute_kacc: the same tiles, the same
  * accumulation and the same values, but output column n is written as plane n of `Ct`
  * (row m at Ct[n * ldc + m], ldc > 0) instead of row m of a row-major C. That is the

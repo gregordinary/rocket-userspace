@@ -953,6 +953,28 @@ rocket_weights *rocket_weights_pack_seg(rocket_ctx *ctx, int M, int K, int N,
 int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
                                  const _Float16 *A, _Float16 *C, rocket_weights *w);
 
+/* One destination of an fp32-output matmul: `N` columns, rows `ldc` floats apart. */
+typedef struct {
+    float *C;
+    int    N;
+    size_t ldc;
+} rocket_f32_dst;
+
+/* Runs `rocket_matmul_fp16_prepacked` and writes the result as scaled fp32: the N output
+ * columns belong, in order, to `ndst` destinations whose `N`s sum to N, and row m of each is
+ * (float)C[m] * row_scale[m], the same value the fp16 entry's C times the scale would give.
+ * Rows `m_live`..M-1 are computed, as the padding of a call whose M was rounded up, and not
+ * written. The scale undoes an activation scaled per row to fit fp16, and several
+ * destinations split a fused weight's members (`rocket_weights_pack_seg`). Each output element
+ * is written once, by the worker that read it.
+ *
+ * Returns what `rocket_matmul_fp16_prepacked` returns, and a negative value for destinations
+ * that do not cover N. A failed call can leave the destinations partly written. `ndst` is in
+ * [1, ROCKET_MAX_FUSE]. */
+int rocket_matmul_fp16_prepacked_f32(rocket_ctx *ctx, int M, int K, int N, const _Float16 *A,
+                                     const rocket_f32_dst *dst, int ndst, int m_live,
+                                     const float *row_scale, rocket_weights *w);
+
 /* Computes fp16 matmuls on a streaming context, for LLM prefill, where each weight is used
  * once per generation. Caching resident weights as the prepacked path does would waste
  * ~20GB of NPU BOs for a 12B model. The streaming context keeps the per-worker fds and the
@@ -1012,6 +1034,15 @@ int rocket_matmul_fp16_stream(rocket_stream *s, int M, int K, int N,
 int rocket_matmul_fp16_stream_fused(rocket_stream *s, int M, int K,
                                     const _Float16 *const *Bs, const int *Ns, int nseg,
                                     const _Float16 *A, _Float16 *C);
+
+/* The streaming matmul of `nseg` >= 1 weights with the fp32 destinations of
+ * `rocket_matmul_fp16_prepacked_f32`. One weight is `rocket_matmul_fp16_stream`'s call, and
+ * several are `rocket_matmul_fp16_stream_fused`'s. A failed call can leave the destinations
+ * partly written. */
+int rocket_matmul_fp16_stream_f32(rocket_stream *s, int M, int K,
+                                  const _Float16 *const *Bs, const int *Ns, int nseg,
+                                  const _Float16 *A, const rocket_f32_dst *dst, int ndst,
+                                  int m_live, const float *row_scale);
 
 /* Packs a quantized int8 weight once and keeps it resident (W8A8), the int8 analogue of
  * the fp16 pack-weights-once path above. The int8 weight B[N,K] is scattered into resident

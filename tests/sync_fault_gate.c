@@ -130,6 +130,12 @@ static void c_stream_t(struct run *r, int nt)
     const _Float16 *Bs[2] = { B, B2 }; const int Ns[2] = { N, 64 };
     CALL(C, M * 256 * 2, rocket_matmul_fp16_stream_fused(s, M, K, Bs, Ns, 2, A, C));
     CALL(C, M * N * 2, rocket_matmul_fp16_stream(s, M, K, N, A, B, C));
+    float scale[M], *F = malloc(M * 256 * 4);
+    for (int m = 0; m < M; m++) scale[m] = 0.5f + 0.25f * (float)m;
+    const rocket_f32_dst d2[2] = { { F, 96, 96 }, { F + M * 96, 160, 160 } }, d1 = { F, N, N };
+    CALL(F, M * 256 * 4, rocket_matmul_fp16_stream_f32(s, M, K, Bs, Ns, 2, A, d2, 2, M, scale));
+    CALL(F, M * N * 4, rocket_matmul_fp16_stream_f32(s, M, K, Bs, Ns, 1, A, &d1, 1, M - 3, scale));
+    free(F);
 out:
     rocket_stream_free(s);
     free(A); free(B); free(B2); free(C);
@@ -149,6 +155,11 @@ static void c_prepacked_t(struct run *r, int nt, unsigned flags)
     NEED(v = rocket_weights_pack_seg(x, M, K, 256, Bs, Ns, 2));
     CALL(C, M * 256 * 2, rocket_matmul_fp16_prepacked(x, M, K, 256, A, C, v));
     CALL(C, M * N * 2, rocket_matmul_fp16_prepacked(x, M, K, N, A, C, w));
+    float scale[M], *F = malloc(M * 256 * 4);
+    for (int m = 0; m < M; m++) scale[m] = 0.5f + 0.25f * (float)m;
+    const rocket_f32_dst d2[2] = { { F, 96, 96 }, { F + M * 96, 160, 160 } };
+    CALL(F, M * 256 * 4, rocket_matmul_fp16_prepacked_f32(x, M, K, 256, A, d2, 2, M - 1, scale, v));
+    free(F);
 out:
     rocket_weights_free(x, w); rocket_weights_free(x, v); rocket_ctx_free(x);
     free(A); free(B); free(B2); free(C);

@@ -416,6 +416,7 @@ if(ROCKETNPU_BUILD_TESTS)
             matmul_batch_rocket    # batched same-shape matmul (one job/group) bit-exact vs per-item (attn QK/AV chaining)
             matmul_prepacked_rocket # pack-weights-once path vs mt vs CPU ref
             matmul_prepacked_crossm_rocket # resident weight reused across compatible M (no re-pack)
+            matmul_f32_dst_rocket # the fp32-destination resident and streaming entries vs the fp16 ones
             matmul_prepacked_canonical_rocket # ROCKET_CTX_TILING_CANONICAL: one resident weight at every M, 4 to 640
             scratch_cache_gate     # GATE: the per-shape scratch cache recycles instead of refusing
             matmul_stream_vs_prepacked_rocket # per-call packB cost (stream vs resident)
@@ -955,6 +956,13 @@ if(ROCKETNPU_BUILD_TESTS)
     rocket_npu_test(matmul_fp32out_rocket COMMAND matmul_fp32out_rocket 64 4096 512)
     rocket_npu_test(matmul_int8_dequant_rocket)
     rocket_npu_test(matmul_prepacked_crossm_rocket)
+    rocket_npu_test(matmul_f32_dst_rocket)
+    rocket_npu_test(matmul_f32_dst_rocket_nokacc COMMAND matmul_f32_dst_rocket ENVIRONMENT "ROCKET_KACC=0")
+    rocket_npu_test(matmul_f32_dst_rocket_pipe COMMAND matmul_f32_dst_rocket
+                    ENVIRONMENT "ROCKET_KACC=0;ROCKET_MM_PIPE=1")
+    rocket_npu_test(matmul_f32_dst_rocket_chain COMMAND matmul_f32_dst_rocket
+                    ENVIRONMENT "ROCKET_BATCH_SUBMIT=1;ROCKET_KACC_CHAIN=1")
+    rocket_npu_test(matmul_f32_dst_rocket_wholetile COMMAND matmul_f32_dst_rocket ENVIRONMENT "ROCKET_MM_STREAM=0")
     # K=1536, where the M=4 tiling does not match the resident one and must be rejected.
     rocket_npu_test(matmul_prepacked_crossm_rocket_reject
                     COMMAND matmul_prepacked_crossm_rocket 1536 256 2 1)

@@ -343,6 +343,7 @@ typedef struct {
     int pipe;                /* use the pipelined CPU-accum compute */
     int core_base;           /* big-core rotation base inherited from the caller thread */
     const struct rkw_planes *pp;  /* channel-planes operands (A and C transposed), or NULL */
+    const mm_f32_sink *sink;      /* an fp32 destination in place of C, or NULL */
 } rkw_arg;
 
 /* The channel-planes form of a call's operands: A given as K planes of M (plane k at
@@ -397,11 +398,6 @@ static void *rkw_thread(void *a)
     rkw_worker *ww = t->ww;
     int nsub = ww->nsub;
 
-    /* Resident, not a per-call malloc: at a prefill shape this is megabytes, and
-     * faulting them in on every matmul cost more than the copy out of them does. */
-    _Float16 *Csub = mm_csub(&ww->bos, (size_t)t->M * nsub);
-    if (!Csub) { t->ret = -1; return NULL; }
-
     /* Prepacked: use this weight's RESIDENT BO for the compute. Swap it into the
      * shared scratch's wt_all and restore afterwards, so the scratch's own wt_all
      * (the streaming re-pack target) is intact for teardown / the next call. This
@@ -432,23 +428,34 @@ static void *rkw_thread(void *a)
         if (t->wt) ww->bos.wt_all = saved_wt;
         t->ret = -1; return NULL;
     }
+    /* K-accumulated on the NPU, each output tile is read once, so it de-tiles straight into
+     * this worker's columns of the destination. The host-summed forms, and the routing
+     * sentinel ROCKET_E_TILING, gather a dense slice first and copy it out. */
+    int dense = !t->kacc;
     if (t->kacc) {
-        t->ret = mm_compute_kacc(t->fd, &ww->pl, &ww->bos, Csub, t_pack);
-        if (t->ret == -2)   /* routing sentinel: host-summed partials */
-            t->ret = mm_compute(t->fd, &ww->pl, &ww->bos, Csub, t_pack);
-    } else if (t->pipe) {
-        t->ret = mm_compute_pipe(t->fd, &ww->pl, &ww->bos, Csub, t_pack);
-    } else {
-        t->ret = mm_compute(t->fd, &ww->pl, &ww->bos, Csub, t_pack);
+        t->ret = t->sink
+            ? mm_compute_kacc_f32(t->fd, &ww->pl, &ww->bos, t->sink, ww->n0, t_pack)
+            : mm_compute_kacc_ldc(t->fd, &ww->pl, &ww->bos, t->C + ww->n0, (size_t)t->N, t_pack);
+        dense = t->ret == ROCKET_E_TILING;
+    }
+    if (dense) {
+        /* Resident, not a per-call malloc: at a prefill shape this is megabytes, and
+         * faulting them in on every matmul cost more than the copy out of them does. */
+        _Float16 *Csub = mm_csub(&ww->bos, (size_t)t->M * nsub);
+        if (!Csub) t->ret = -1;
+        else t->ret = t->pipe ? mm_compute_pipe(t->fd, &ww->pl, &ww->bos, Csub, t_pack)
+                              : mm_compute(t->fd, &ww->pl, &ww->bos, Csub, t_pack);
+        if (t->ret == 0) {
+            if (t->sink)
+                mm_f32_sink_rows(t->sink, ww->n0, Csub, t->M, nsub);
+            else
+                for (int m = 0; m < t->M; m++)
+                    memcpy(t->C + (size_t)m * t->N + ww->n0, Csub + (size_t)m * nsub,
+                           (size_t)nsub * sizeof(_Float16));
+        }
     }
 
     if (t->wt) ww->bos.wt_all = saved_wt;   /* restore the scratch's own weight BO */
-
-    if (t->ret == 0)
-        for (int m = 0; m < t->M; m++)
-            memcpy(t->C + (size_t)m * t->N + ww->n0,
-                   Csub + (size_t)m * nsub,
-                   (size_t)nsub * sizeof(_Float16));
     return NULL;
 }
 
@@ -458,7 +465,7 @@ static void *rkw_thread(void *a)
 static int rkw_run(rocket_ctx *ctx, int M, int K, int N,
                    const _Float16 *A, const _Float16 *B, _Float16 *C, mm_scratch *sc,
                    rocket_weights *rw, const mm_wt_seg *segs, int nseg,
-                   const struct rkw_planes *pp)
+                   const struct rkw_planes *pp, const mm_f32_sink *sink)
 {
     if (!ctx || !sc) return -1;
     if (M != sc->M || K != sc->K || N != sc->N) {
@@ -507,7 +514,7 @@ static int rkw_run(rocket_ctx *ctx, int M, int K, int N,
     for (int t = 0; t < sc->nt; t++) {
         const rocket_bo *wt = rw ? &rw->wt[t] : NULL;
         args[t] = (rkw_arg){ ctx->fd[t], &sc->w[t], A, packed, B, wt, C,
-                             M, N, 0, t, segs, nseg, kacc, pipe, base, pp };
+                             M, N, 0, t, segs, nseg, kacc, pipe, base, pp, sink };
     }
     rocket_fanout_run(sc->nt, args, sizeof args[0], rkw_thread);
 
@@ -538,10 +545,11 @@ static int weights_fit_scratch(const rocket_weights *w, const mm_scratch *sc)
  * SECTION — Public API: prepacked (resident-weight) matmul
  * ==========================================================================*/
 
-int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
-                                 const _Float16 *A, _Float16 *C, rocket_weights *w)
+/* The body of the two resident entries: C, or `sink` in its place. */
+static int rkw_prepacked(rocket_ctx *ctx, int M, int K, int N, const _Float16 *A, _Float16 *C,
+                         const mm_f32_sink *sink, rocket_weights *w)
 {
-    if (!ctx || !w || !A || !C) return -1;
+    if (!ctx || !w || !A) return -1;
     if (K != w->K || N != w->N) return -1;
     if (w->split) {
         ROCKET_LOGE("rocket_matmul_fp16_prepacked: weight packed for the M split "
@@ -563,7 +571,38 @@ int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
         return ROCKET_E_TILING;
     }
     /* weights resident in w->wt[]; pass rw=w (workers swap them in), B=NULL. */
-    return rkw_run(ctx, M, K, N, A, /*B=*/NULL, C, sc, /*rw=*/w, /*segs=*/NULL, 0, NULL);
+    return rkw_run(ctx, M, K, N, A, /*B=*/NULL, C, sc, /*rw=*/w, /*segs=*/NULL, 0, NULL, sink);
+}
+
+int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
+                                 const _Float16 *A, _Float16 *C, rocket_weights *w)
+{
+    if (!C) return -1;
+    return rkw_prepacked(ctx, M, K, N, A, C, NULL, w);
+}
+
+/* Do the destinations cover a matmul's N columns, each with room for its own? */
+static int f32_dst_ok(const rocket_f32_dst *dst, int ndst, int m_live, const float *row_scale,
+                      int M, int N)
+{
+    if (!dst || !row_scale || ndst < 1 || ndst > ROCKET_MAX_FUSE || m_live < 1 || m_live > M)
+        return 0;
+    int tot = 0;
+    for (int i = 0; i < ndst; i++) {
+        if (!dst[i].C || dst[i].N <= 0 || dst[i].N > N - tot || dst[i].ldc < (size_t)dst[i].N)
+            return 0;
+        tot += dst[i].N;
+    }
+    return tot == N;
+}
+
+int rocket_matmul_fp16_prepacked_f32(rocket_ctx *ctx, int M, int K, int N, const _Float16 *A,
+                                     const rocket_f32_dst *dst, int ndst, int m_live,
+                                     const float *row_scale, rocket_weights *w)
+{
+    if (!f32_dst_ok(dst, ndst, m_live, row_scale, M, N)) return -1;
+    const mm_f32_sink sink = { dst, ndst, m_live, row_scale };
+    return rkw_prepacked(ctx, M, K, N, A, NULL, &sink, w);
 }
 
 int rocket_matmul_fp16_prepacked_planes(rocket_ctx *ctx, int M, int K, int N,
@@ -584,7 +623,7 @@ int rocket_matmul_fp16_prepacked_planes(rocket_ctx *ctx, int M, int K, int N,
         return ROCKET_E_TILING;
     }
     const struct rkw_planes pp = { At, lda, m_live, k_live, Ct, (size_t)M };
-    return rkw_run(ctx, M, K, N, NULL, /*B=*/NULL, NULL, sc, w, /*segs=*/NULL, 0, &pp);
+    return rkw_run(ctx, M, K, N, NULL, /*B=*/NULL, NULL, sc, w, /*segs=*/NULL, 0, &pp, NULL);
 }
 
 /* ============================================================================
@@ -619,14 +658,16 @@ int rocket_matmul_fp16_stream(rocket_stream *s, int M, int K, int N,
     if (!s || !A || !B || !C) return -1;
     mm_scratch *sc = ctx_scratch(s->ctx, M, K, N, 0);
     if (!sc) return -1;
-    return rkw_run(s->ctx, M, K, N, A, B, C, sc, /*rw=*/NULL, /*segs=*/NULL, 0, NULL); /* B -> re-pack */
+    return rkw_run(s->ctx, M, K, N, A, B, C, sc, /*rw=*/NULL, /*segs=*/NULL, 0, NULL, NULL); /* B -> re-pack */
 }
 
-int rocket_matmul_fp16_stream_fused(rocket_stream *s, int M, int K,
-                                    const _Float16 *const *Bs, const int *Ns, int nseg,
-                                    const _Float16 *A, _Float16 *C)
+/* The body of the two fused streaming entries: C, or `sink` in its place (whose destinations
+ * the caller has checked against sum(Ns)). */
+static int rkw_stream_fused(rocket_stream *s, int M, int K,
+                            const _Float16 *const *Bs, const int *Ns, int nseg,
+                            const _Float16 *A, _Float16 *C, const mm_f32_sink *sink)
 {
-    if (!s || !Bs || !Ns || !A || !C || nseg < 1 || nseg > ROCKET_MAX_FUSE) return -1;
+    if (!s || !Bs || !Ns || !A || nseg < 1 || nseg > ROCKET_MAX_FUSE) return -1;
 
     /* Lay the weights out contiguously along the combined N and validate. */
     mm_wt_seg segs[ROCKET_MAX_FUSE];
@@ -642,5 +683,30 @@ int rocket_matmul_fp16_stream_fused(rocket_stream *s, int M, int K,
      * the segments (segs != NULL -> mm_pack_weights_seg into the scratch's wt_all). */
     mm_scratch *sc = ctx_scratch(s->ctx, M, K, Ntot, 0);
     if (!sc) return -1;
-    return rkw_run(s->ctx, M, K, Ntot, A, /*B=*/NULL, C, sc, /*rw=*/NULL, segs, nseg, NULL);
+    if (nseg == 1)                        /* one weight: the plain row-parallel pack */
+        return rkw_run(s->ctx, M, K, Ntot, A, Bs[0], C, sc, /*rw=*/NULL, NULL, 0, NULL, sink);
+    return rkw_run(s->ctx, M, K, Ntot, A, /*B=*/NULL, C, sc, /*rw=*/NULL, segs, nseg, NULL, sink);
+}
+
+int rocket_matmul_fp16_stream_fused(rocket_stream *s, int M, int K,
+                                    const _Float16 *const *Bs, const int *Ns, int nseg,
+                                    const _Float16 *A, _Float16 *C)
+{
+    if (!C) return -1;
+    return rkw_stream_fused(s, M, K, Bs, Ns, nseg, A, C, NULL);
+}
+
+int rocket_matmul_fp16_stream_f32(rocket_stream *s, int M, int K,
+                                  const _Float16 *const *Bs, const int *Ns, int nseg,
+                                  const _Float16 *A, const rocket_f32_dst *dst, int ndst,
+                                  int m_live, const float *row_scale)
+{
+    int N = 0;
+    for (int i = 0; Ns && i < nseg && nseg <= ROCKET_MAX_FUSE; i++) {
+        if (Ns[i] <= 0 || Ns[i] > INT_MAX - N) return -1;
+        N += Ns[i];
+    }
+    if (!f32_dst_ok(dst, ndst, m_live, row_scale, M, N)) return -1;
+    const mm_f32_sink sink = { dst, ndst, m_live, row_scale };
+    return rkw_stream_fused(s, M, K, Bs, Ns, nseg, A, NULL, &sink);
 }
