@@ -517,8 +517,10 @@ cmake --install build --prefix /usr/local            # export the rocketnpu::roc
 ctest --test-dir build                               # correctness tests (skip off-device)
 ```
 
-The default is `-O2`. `-DROCKETNPU_OPT_FLAGS="-O3;-mcpu=native;-DNDEBUG"` overrides it. On
-the matmul path, which is memory-bound and gather-bound, those flags are flat within ±3%.
+The default is `-O3`, with no CPU named, so one build runs on both parts. Against `-O2` it
+raises Llama-3.2-3B's prefill 1.01-1.02x at pp2048, where the flash attention runs, and leaves
+pp512 level. `-mcpu=cortex-a76` on top is level at both [HW sweep 2026-11-30].
+`-DROCKETNPU_OPT_FLAGS` appends flags.
 
 Off-device the full build compiles on x86, with a portable `_Float16` and the NEON readback
 intrinsics behind `__aarch64__`. The NEON microbenchmarks build only where the AArch64

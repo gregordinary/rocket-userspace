@@ -162,11 +162,13 @@ if(ROCKETNPU_PROVIDER STREQUAL "builtin")
 endif()
 
 # Optimization flags for the hot library (pack/scatter/readback/CPU-K-accum).
-# Defaults to -O2. Override per-build to benchmark or to
-# adopt a faster target, e.g.:
-#   -DROCKETNPU_OPT_FLAGS="-O3;-mcpu=native;-DNDEBUG"
+# Defaults to -O3, which vectorizes host loops that GCC's -O2 cost model leaves scalar: 1.02x
+# on a 3 B prefill at pp2048, where the flash attention runs, and level at pp512. -mcpu=cortex-a76
+# on top of it was level at both [HW sweep 2026-11-30, RK1], so the default names no CPU and one
+# build runs on the RK3588 and the RK3576. Override per-build to benchmark, e.g.:
+#   -DROCKETNPU_OPT_FLAGS="-mcpu=native;-DNDEBUG"
 #   plus -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON for LTO.
-# Appended AFTER -O2 so a later -O3 wins. NOT a place for -ffast-math (the layout
+# Appended AFTER -O3 so a later flag wins. NOT a place for -ffast-math (the layout
 # index math + fp16 converts care about NaN/Inf/rounding); -fno-math-errno /
 # -fno-trapping-math are the safe subset, gated by the cosine-sim correctness
 # matrix (tests/correctness_matrix.sh).
@@ -178,7 +180,7 @@ set_target_properties(rocketnpu_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rocketnpu_obj
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE ${DRM_INCLUDE_DIRS})
-target_compile_options(rocketnpu_obj PRIVATE -O2 -Wall -Wextra ${DRM_CFLAGS_OTHER} ${ROCKETNPU_OPT_FLAGS})
+target_compile_options(rocketnpu_obj PRIVATE -O3 -Wall -Wextra ${DRM_CFLAGS_OTHER} ${ROCKETNPU_OPT_FLAGS})
 target_compile_definitions(rocketnpu_obj PRIVATE ROCKETNPU_DRIVER_NAME="${ROCKETNPU_DRIVER_NAME}")
 
 add_library(rocketnpu STATIC $<TARGET_OBJECTS:rocketnpu_obj>)

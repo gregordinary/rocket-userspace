@@ -645,8 +645,8 @@ rocket_pool_int8_pack_rk3576(int fd, const rocket_pool_desc *d, int in_zp)
         par->nslice = n;
         for (s = 0; s < n; s++) {
             rocket_pool_desc sd = *d;
-            unsigned x0, ows, col, iws;
-            int pl, pr;
+            unsigned x0 = 0, ows = 0, col = 0, iws = 0;
+            int pl = 0, pr = 0;
             r76p_slice_plan(d, s, &x0, &ows, &col, &iws, &pl, &pr);
             sd.iw = (int)iws; sd.pad_left = pl; sd.pad_right = pr;
             par->slice[s] = rocket_pool_int8_pack_rk3576(fd, &sd, in_zp);

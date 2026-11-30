@@ -70,6 +70,13 @@ static inline int rocket_arena_open(rocket_arena *a, rocket_scratch_pool *pool, 
 {
     a->off = 0;
     if (need == 0) need = 1;
+    if (need > (size_t)PTRDIFF_MAX) {          /* a size computation that wrapped */
+#ifndef NDEBUG
+        a->pool = NULL;
+#endif
+        a->base = NULL; a->cap = 0; a->owned = 0;
+        return -1;
+    }
 #ifndef NDEBUG
     a->pool = pool;
     /* THE ONE MISUSE THAT CANNOT BE FOUND BY READING. A pool is a single high-water
