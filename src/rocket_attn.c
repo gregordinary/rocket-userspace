@@ -17,6 +17,7 @@
 #endif
 
 #include "rocket_attn.h"
+#include "rocket_attn_internal.h"
 #include "rocket_npu.h"       /* rocket_open / rocket_close (the mt worker fds)  */
 #include "rocket_matmul.h"    /* rocket_matmul_fp16 (C = A·B^T) */
 #include "rocket_matmul_internal.h"   /* rocket_mm_batch_run_rows */
@@ -49,13 +50,12 @@ static int attn_host_softmax_env(int dflt)
     const char *e = getenv("ROCKET_ATTN_HOST_SOFTMAX");
     return e && *e ? (atoi(e) != 0) : dflt;
 }
-static void host_softmax_rows(int M, int N, const _Float16 *in, _Float16 *out){
-    for (int m = 0; m < M; m++) {
-        const _Float16 *xp = in + (size_t)m*N; _Float16 *op = out + (size_t)m*N;
-        float mx = -INFINITY; for (int n=0;n<N;n++){ float v=(float)xp[n]; if (v>mx) mx=v; }
-        float s = 0.f; for (int n=0;n<N;n++){ float e=expf((float)xp[n]-mx); op[n]=(_Float16)e; s+=e; }
-        float inv = s>0.f ? 1.f/s : 0.f; for (int n=0;n<N;n++) op[n]=(_Float16)((float)op[n]*inv);
-    }
+/* One row of rkt_host_softmax_rows without the vector exponential. */
+static void host_softmax_row_scalar(int N, const _Float16 *xp, _Float16 *op)
+{
+    float mx = -INFINITY; for (int n=0;n<N;n++){ float v=(float)xp[n]; if (v>mx) mx=v; }
+    float s = 0.f; for (int n=0;n<N;n++){ float e=expf((float)xp[n]-mx); op[n]=(_Float16)e; s+=e; }
+    float inv = s>0.f ? 1.f/s : 0.f; for (int n=0;n<N;n++) op[n]=(_Float16)((float)op[n]*inv);
 }
 
 /* ############################################################################
@@ -266,7 +266,7 @@ int rocket_mha_self_fp16(int fd, int T, int d, int n_head, const _Float16 *x,
 
         /* P = softmax(scores) row-wise over the Tn columns; pad columns -> ~0. On the host by
          * default; the on-NPU softmax when ROCKET_ATTN_HOST_SOFTMAX=0 (it is transfer-bound). */
-        if (g_attn_host_sm) host_softmax_rows(Tp, Tn, sc, P);
+        if (g_attn_host_sm) rkt_host_softmax_rows(Tp, Tn, sc, P);
         else if ((rc = rocket_softmax_fp16(fd, Tp, Tn, sc, P)) != 0) goto out;
 
         /* ctx_h[Tp,dh] = P·v_h  (M=Tp,K=Tn,N=dh) -> scatter into ctx columns [off,off+dh) */
@@ -702,7 +702,7 @@ static int fa_mask_scores(_Float16 *sc, const _Float16 *mask, int n_tokens, int 
 }
 
 /* ---- fused host softmax (ROCKET_FA_FUSED_SOFTMAX, default ON) ------------------------
- * fa_mask_scores + host_softmax_rows walk a head's [Tp,Kn] scores four times and round twice:
+ * fa_mask_scores + rkt_host_softmax_rows walk a head's [Tp,Kn] scores four times and round twice:
  * the scaled, masked score is stored as fp16, then each exponential is stored as fp16 and read
  * back to normalize. This does one row at a time in fp32 (score, mask, max, exp, sum, scale)
  * and rounds to fp16 once, with a vectorized exp (Cephes range reduction and a degree-6
@@ -771,6 +771,54 @@ static inline float32x4_t fa_vexp_nonpos(float32x4_t x)
 }
 #endif
 
+void rkt_host_softmax_rows(int M, int N, const _Float16 *in, _Float16 *out)
+{
+#ifdef FA_NEON
+    float stackbuf[2048];
+    float *buf = N <= 2048 ? stackbuf : malloc((size_t)N * sizeof(float));
+    if (buf) {
+        for (int m = 0; m < M; m++) {
+            const _Float16 *xp = in + (size_t)m * N;
+            _Float16 *op = out + (size_t)m * N;
+            float32x4_t vm = vdupq_n_f32(-INFINITY);
+            int n = 0;
+            for (; n + 8 <= N; n += 8) {          /* maxnm: a NaN score does not become the max */
+                const float16x8_t h = vld1q_f16((const __fp16 *)(xp + n));
+                vm = vmaxnmq_f32(vm, vmaxnmq_f32(vcvt_f32_f16(vget_low_f16(h)), vcvt_high_f32_f16(h)));
+            }
+            float mx = vmaxnmvq_f32(vm);
+            for (; n < N; n++) { float v = (float)xp[n]; if (v > mx) mx = v; }
+            const float32x4_t vmx = vdupq_n_f32(mx);
+            float32x4_t vs = vdupq_n_f32(0.f);
+            for (n = 0; n + 16 <= N; n += 16) {
+                const float16x8_t h0 = vld1q_f16((const __fp16 *)(xp + n));
+                const float16x8_t h1 = vld1q_f16((const __fp16 *)(xp + n + 8));
+                const float32x4_t e0 = fa_vexp_nonpos(vsubq_f32(vcvt_f32_f16(vget_low_f16(h0)), vmx));
+                const float32x4_t e1 = fa_vexp_nonpos(vsubq_f32(vcvt_high_f32_f16(h0), vmx));
+                const float32x4_t e2 = fa_vexp_nonpos(vsubq_f32(vcvt_f32_f16(vget_low_f16(h1)), vmx));
+                const float32x4_t e3 = fa_vexp_nonpos(vsubq_f32(vcvt_high_f32_f16(h1), vmx));
+                vst1q_f32(buf + n, e0);     vst1q_f32(buf + n + 4, e1);
+                vst1q_f32(buf + n + 8, e2); vst1q_f32(buf + n + 12, e3);
+                vs = vaddq_f32(vaddq_f32(vaddq_f32(vs, e0), e1), vaddq_f32(e2, e3));
+            }
+            float s = vaddvq_f32(vs);
+            for (; n < N; n++) s += buf[n] = expf((float)xp[n] - mx);
+            const float inv = s > 0.f ? 1.f / s : 0.f;
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            for (n = 0; n + 8 <= N; n += 8)
+                vst1q_f16((__fp16 *)(op + n),
+                          vcvt_high_f16_f32(vcvt_f16_f32(vmulq_f32(vld1q_f32(buf + n), vinv)),
+                                            vmulq_f32(vld1q_f32(buf + n + 4), vinv)));
+            for (; n < N; n++) op[n] = (_Float16)(buf[n] * inv);
+        }
+        if (buf != stackbuf) free(buf);
+        return;
+    }
+#endif
+    for (int m = 0; m < M; m++)
+        host_softmax_row_scalar(N, in + (size_t)m * N, out + (size_t)m * N);
+}
+
 /* Score j of query row i in a head's scores held as blocks of `seg` keys: block b is a
  * [Tp][seg] matrix at element b*Tp*seg (the blocked row handoff; see fa_rows_bos). One block,
  * seg == Kn, is plain [Tp][Kn] rows. A run of four never crosses a block (seg % 16 == 0). */
@@ -796,7 +844,7 @@ static int fa_softmax_fused(const _Float16 *sc, _Float16 *P, const _Float16 *mas
             sc = P;
         }
         const int s = fa_mask_scores((_Float16 *)sc, mask, n_tokens, n_kv, Tp, Kn, scale, softcap);
-        host_softmax_rows(Tp, Kn, sc, P); return s;
+        rkt_host_softmax_rows(Tp, Kn, sc, P); return s;
     }
     const fa_f4 floor4 = { -30000.f, -30000.f, -30000.f, -30000.f };
     const fa_f4 sat4   = { FA_SAT, FA_SAT, FA_SAT, FA_SAT };
@@ -1007,7 +1055,7 @@ static int fa_heads_range_batched(int fd, int n_tokens, int n_kv, int head_dim,
                 sat = fa_mask_scores(scg, mask, n_tokens, n_kv, Tp, Kn, scale, softcap);
                 FA_ACC(pf, mask, t0);
                 t0 = FA_T0(pf);
-                if (host_sm) host_softmax_rows(Tp, Kn, scg, Pg);
+                if (host_sm) rkt_host_softmax_rows(Tp, Kn, scg, Pg);
                 else if ((rc = rocket_softmax_fp16(fd, Tp, Kn, scg, Pg)) != 0) { FA_ACC(pf, softmax, t0); break; }
                 FA_ACC(pf, softmax, t0);
             }
@@ -1256,7 +1304,7 @@ static int fa_heads_range(int fd, int n_tokens, int n_kv, int head_dim, int dv,
             sat = fa_mask_scores(sc, mask, n_tokens, n_kv, Tp, Kn, scale, softcap);
             FA_ACC(pf, mask, t0);
             t0 = FA_T0(pf);
-            if (host_sm) host_softmax_rows(Tp, Kn, sc, P);
+            if (host_sm) rkt_host_softmax_rows(Tp, Kn, sc, P);
             else if ((rc = rocket_softmax_fp16(fd, Tp, Kn, sc, P)) != 0) {
                 FA_ACC(pf, softmax, t0); fa_prof_merge(pf); return rc;
             }

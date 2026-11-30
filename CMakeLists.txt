@@ -452,7 +452,8 @@ if(ROCKETNPU_BUILD_TESTS)
             regcmd_golden_gate     # host-only GATE: every regcmd generator's words against a golden hash file (no HW)
             matmul_plan_gate       # host-only GATE: the shared matmul tiling policy's invariants (no HW)
             cube_transpose_gate    # host-only GATE: the plane <-> cube-group transposes vs the per-channel loop (no HW)
-            cube_index_gate        # host-only GATE: rocket_cube.h's index helpers and weight scatters vs npu_regcmd.c (no HW)
+            cube_index_gate        # host-only GATE: rocket_cube.h's index helpers, scatters and readbacks vs npu_regcmd.c (no HW)
+            attn_softmax_gate      # host-only GATE: the attention paths' host softmax vs an fp64 one (no HW)
             regcmd_rk3576_gate     # host-only GATE: RK3576 conv regcmd vs the vendor capture (no HW)
             pool_rk3576_bracket_gate # host-only GATE: the RK3576 pool's PREP/FINI brackets against a mock provider (no HW)
             pool_stock_kernel_gate # host-only GATE: no pool reaches a driver without the PPU completion (mock provider, no HW)
@@ -601,13 +602,14 @@ if(ROCKETNPU_BUILD_TESTS)
     # the conv width probe reads the library's output stamp to count elements never written;
     # the cube transpose gate checks rocket_cube.h's plane moves against the per-channel loop;
     # the per-channel depthwise and direct gates model the device from the plan the entry used;
+    # the softmax gate calls the attention paths' internal host softmax;
     # the open race gate reads the bound-core count the RK3576 fd guard itself reads;
     # the batch gate drives the row-major entry the flash attention uses
     foreach(t prototype_shared_scratch_rocket crossop_chain_rocket rk3576_cbuf_base
               rk3576_lut_probe rk3576_add_probe rk3576_mm_requant rk3576_w8a8_route
               pool_int8_native_probe deconv_extent_probe matmul_bf16_stream_rocket
               replay_dump rk3576_mm_fp16_envelope rk3576_mm_bf16_probe
-              rk3576_conv_width_probe cube_transpose_gate cube_index_gate rk3576_stallk_map
+              rk3576_conv_width_probe cube_transpose_gate cube_index_gate attn_softmax_gate rk3576_stallk_map
               conv_dw_int8_perc_runtime conv2d_int8_q_perc_rocket conv_model_bench
               open_guard_race_rocket matmul_batch_rocket iface_minor_trust_gate
               prepacked_cost_gate sync_fault_gate arg_guard_gate)
@@ -742,6 +744,7 @@ if(ROCKETNPU_BUILD_TESTS)
     rocket_host_test(matmul_plan_gate_rk3576 COMMAND matmul_plan_gate rk3576)
     rocket_host_test(cube_transpose_gate)
     rocket_host_test(cube_index_gate)
+    rocket_host_test(attn_softmax_gate)
     rocket_host_test(regcmd_rk3576_gate)                # forces ROCKET_CHIP=rk3576 itself
     # Every RK3588 and RK3576 generator over a fixed sweep, at default settings and under each
     # diagnostic environment variable, against the hashes recorded in the golden file. Each
