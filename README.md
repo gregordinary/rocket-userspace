@@ -426,7 +426,7 @@ At equal residency, int8 changes prefill speed by a few percent, and int4 slows 
 weight bytes [HW sweep 2026-11-21]. The models are Llama-3.2-3B-Instruct, Ministral-3-3B-Instruct,
 Ministral-3-8B-Instruct and Qwen3.5-9B. On Gemma-4-12B, where resident fp16 places 94% of the
 weights, int8 places all of them and runs at 1.11-1.19x resident fp16 at pp2048. Resident
-group-wise int4 runs Gemma-4-12B at 0.28x resident fp16 at pp512 [HW sweep 2026-11-22].
+group-wise int4 runs Gemma-4-12B at 0.34x resident fp16 at pp512 [HW sweep 2026-11-30, 927.5 MHz].
 
 **Conditions:** as the matmul table above. llama.cpp b11539, F16 GGUFs, `llama-bench -n 0 -r 3
 -t 8` unpinned at the default `-b` and `-ub`, pp512 and pp2048 unless stated. The int8 weights

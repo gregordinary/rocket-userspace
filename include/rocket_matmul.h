@@ -960,11 +960,10 @@ typedef struct {
     size_t ldc;
 } rocket_f32_dst;
 
-/* Runs `rocket_matmul_fp16_prepacked` and writes the result as scaled fp32: the N output
- * columns belong, in order, to `ndst` destinations whose `N`s sum to N, and row m of each is
- * (float)C[m] * row_scale[m], the same value the fp16 entry's C times the scale would give.
- * Rows `m_live`..M-1 are computed, as the padding of a call whose M was rounded up, and not
- * written. The scale undoes an activation scaled per row to fit fp16, and several
+/* Runs `rocket_matmul_fp16_prepacked` and writes the result as scaled fp32. The N output
+ * columns belong, in order, to `ndst` destinations whose `N`s sum to N. Row m of each is
+ * (float)C[m] * row_scale[m], exactly. Rows `m_live`..M-1 pad a call whose M was rounded up,
+ * and they are not written. The scale undoes an activation scaled per row to fit fp16. Several
  * destinations split a fused weight's members (`rocket_weights_pack_seg`). Each output element
  * is written once, by the worker that read it.
  *
