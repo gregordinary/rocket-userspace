@@ -803,7 +803,7 @@ the output.
 | `matmul_tiled_rocket` | tiled fp16 matmul + profiling/sweep options (the workhorse) |
 | `matmul_mt_rocket` | multicore correctness + scaling |
 | `matmul_prepacked_rocket` | resident-weights path vs mt vs CPU ref |
-| `matmul_prepacked_crossm_rocket` | one resident weight reused bit-exact across compatible M (pack@512 -> run@256/512/768). Incompatible small-M rejected |
+| `matmul_prepacked_crossm_rocket` | one resident weight reused bit-exact across compatible M (pack@512 -> run@256/512/768). The `_reject` run, at K 1536, checks that an incompatible small M returns -2 and logs nothing above debug level |
 | `matmul_prepacked_canonical_rocket` | `ROCKET_CTX_TILING_CANONICAL`: one resident weight per shape, packed once at M 60 or 512, computed at every M in 4-640, every element exact against an integer reference, over the Laya projection shapes |
 | `matmul_stream_vs_prepacked_rocket` | per-call packB cost (stream vs resident) |
 | `iova_ceiling_rocket` | the 32-bit IOVA window size, per-fd vs shared |

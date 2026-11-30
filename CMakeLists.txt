@@ -955,6 +955,9 @@ if(ROCKETNPU_BUILD_TESTS)
     rocket_npu_test(matmul_fp32out_rocket COMMAND matmul_fp32out_rocket 64 4096 512)
     rocket_npu_test(matmul_int8_dequant_rocket)
     rocket_npu_test(matmul_prepacked_crossm_rocket)
+    # K=1536, where the M=4 tiling does not match the resident one and must be rejected.
+    rocket_npu_test(matmul_prepacked_crossm_rocket_reject
+                    COMMAND matmul_prepacked_crossm_rocket 1536 256 2 1)
     rocket_npu_test(matmul_prepacked_canonical_rocket TIMEOUT 600)
     # Every row is verified (FULL_ROWS=1), and K != N in every registration: with K == N a
     # field that swapped the two would compute a plausible surface.

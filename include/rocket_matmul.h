@@ -891,9 +891,10 @@ int rocket_matmul_fp16_mt(int M, int K, int N,
  * the warmup `M` is therefore reused directly at the prefill `M` whenever the tiling
  * matches, with no re-pack. The tiling matches in the common LLM and Whisper case.
  *
- * `K` and `N` must still match. An incompatible tiling returns -2, so that the caller
- * re-packs for that `M`. One example is a pack at M>=256 called at a small `M` whose `Kt`
- * grows.
+ * `K` and `N` must still match. An incompatible tiling returns -2 (`ROCKET_E_TILING`), so
+ * that the caller re-packs for that `M` or streams the call. One example is a pack at
+ * M>=256 called at a small `M` whose `Kt` grows. A caller that varies `M` meets this in
+ * normal use, so the library logs it at debug level only.
  *
  * A context is not thread-safe. It changes its shared per-shape scratch (the A-pack buffer
  * and the per-worker BOs that a compute borrows) every call, and grows its shape and weight

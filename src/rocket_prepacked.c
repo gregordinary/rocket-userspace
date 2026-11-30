@@ -554,11 +554,13 @@ int rocket_matmul_fp16_prepacked(rocket_ctx *ctx, int M, int K, int N,
     mm_scratch *sc = ctx_scratch(ctx, M, K, N, 0);
     if (!sc) return -1;
     /* The weight scatter is M-independent; reject only a genuine tiling mismatch (e.g. a
-     * weight packed at M>=256 used at M<256, where Kt grows) so the caller can re-pack. */
+     * weight packed at M>=256 used at M<256, where Kt grows) so the caller can re-pack.
+     * Logged at debug: a caller that varies M meets it in normal use, and the return code
+     * carries it. The int8 and int4 tilings do not depend on M, so theirs stay errors. */
     if (!weights_fit_scratch(w, sc)) {
-        ROCKET_LOGE("rocket_matmul_fp16_prepacked: weight tiling (packed M=%d) "
-                "incompatible with M=%d — re-pack needed\n", w->M, M);
-        return -2;
+        ROCKET_LOGD("rocket_matmul_fp16_prepacked: weight tiling (packed M=%d) "
+                "incompatible with M=%d: re-pack or stream\n", w->M, M);
+        return ROCKET_E_TILING;
     }
     /* weights resident in w->wt[]; pass rw=w (workers swap them in), B=NULL. */
     return rkw_run(ctx, M, K, N, A, /*B=*/NULL, C, sc, /*rw=*/w, /*segs=*/NULL, 0, NULL);
@@ -577,8 +579,8 @@ int rocket_matmul_fp16_prepacked_planes(rocket_ctx *ctx, int M, int K, int N,
     mm_scratch *sc = ctx_scratch(ctx, M, K, N, w->split);
     if (!sc) return -1;
     if (!weights_fit_scratch(w, sc)) {
-        ROCKET_LOGE("rocket_matmul_fp16_prepacked_planes: weight tiling (packed M=%d) "
-                    "incompatible with M=%d — re-pack needed\n", w->M, M);
+        ROCKET_LOGD("rocket_matmul_fp16_prepacked_planes: weight tiling (packed M=%d) "
+                    "incompatible with M=%d: re-pack or stream\n", w->M, M);
         return ROCKET_E_TILING;
     }
     const struct rkw_planes pp = { At, lda, m_live, k_live, Ct, (size_t)M };

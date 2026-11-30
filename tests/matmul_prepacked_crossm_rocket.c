@@ -9,7 +9,8 @@
  * weight scatter positions don't move. This gate packs B ONCE at M=512 and computes
  * C[M,N]=A·Bᵀ at M=256, 512, 768 against the SAME rocket_weights, verifying each is
  * bit-correct vs a CPU reference. It also confirms that a small M (M=4, whose Kt grows
- * past the M>=256 value) is correctly REJECTED (-2) so the caller knows to re-pack.
+ * past the M>=256 value) is correctly REJECTED (-2) so the caller knows to re-pack, and
+ * that the rejection logs nothing above debug level: it is routine for a caller that varies M.
  *
  * THE CHECK IS EXACT AND COVERS EVERY ROW. The operands are hashed integers (A in [-3,3],
  * B in [-2,2], tests/test_fill.h), so every sum is an exact fp16 integer and the result
@@ -18,9 +19,15 @@
  * distinct values, and the check probed ~9 rows under a bar of 0.5 absolute AND 5%
  * relative. The output starts as an fp16 NaN sentinel.
  *
- * CTest target matmul_prepacked_crossm_rocket; skip-code 2 off-device.
- *   sudo ./matmul_prepacked_crossm_rocket            # K=256 N=256, T=2
- *   sudo ./matmul_prepacked_crossm_rocket 512 512 3  # custom K N T
+ * WHICH BRANCH M=4 TAKES DEPENDS ON K. At the default K=768 the M=4 tiling is compatible, so
+ * that run checks the reuse. At K=1536 it is not, so that run checks the rejection, and its
+ * fourth argument makes a compatible tiling a failure: a tiling change that stops reaching the
+ * rejection is seen, and K must then be raised.
+ *
+ * CTest targets matmul_prepacked_crossm_rocket and _reject; skip-code 2 off-device.
+ *   sudo ./matmul_prepacked_crossm_rocket                # K=768 N=256 T=2
+ *   sudo ./matmul_prepacked_crossm_rocket 512 512 3      # custom K N T
+ *   sudo ./matmul_prepacked_crossm_rocket 1536 256 2 1   # M=4 must be rejected
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -28,6 +35,7 @@
 #include <string.h>
 #include <math.h>
 
+#include "rocket_log.h"
 #include "rocket_npu.h"
 #include "rocket_matmul.h"
 #include "test_fill.h"
@@ -57,11 +65,20 @@ static int verify_all(const _Float16 *C, const _Float16 *A, const _Float16 *B,
     return (bad || inexact) ? 1 : 0;
 }
 
+/* Counts the messages above debug level, and prints them. */
+static void count_loud(rocket_log_level level, const char *text, void *user_data)
+{
+    if (level >= ROCKET_LOG_DEBUG) return;
+    ++*(int *)user_data;
+    printf("    logged: %s", text);
+}
+
 int main(int argc, char **argv)
 {
-    int K = argc > 1 ? atoi(argv[1]) : 768;   /* large enough that Kt depends on Mt */
+    int K = argc > 1 ? atoi(argv[1]) : 768;
     int N = argc > 2 ? atoi(argv[2]) : 256;
     int T = argc > 3 ? atoi(argv[3]) : 2;
+    int must_reject = argc > 4 ? atoi(argv[4]) : 0;   /* M=4 has to come back -2 */
     const int Mpack = 512;
     const int Mrun[] = { 256, 512, 768 };       /* all >= MAX_TILE -> same tiling as Mpack */
     const int Mmax = 768;
@@ -102,9 +119,17 @@ int main(int argc, char **argv)
      * be reused -> reject (-2). But for small K, Kt==K regardless of Mt and M=4 stays
      * compatible -> then it must compute CORRECTLY. Accept either, fail a wrong answer. */
     tf_sentinel_f16(C, (size_t)4*N);
+    static int loud = 0;                        /* outlives main's frame, as a callback's data must */
+    rocket_log_set_callback(count_loud, &loud);
     int r4 = rocket_matmul_fp16_prepacked(ctx, 4, K, N, A, C, w);
-    if (r4 == -2) {
-        printf("  M=4: ret=-2 -> PASS (incompatible tiling correctly rejected)\n");
+    rocket_log_set_callback(NULL, NULL);
+    if (r4 == ROCKET_E_TILING) {
+        printf("  M=4: ret=-2, %d messages above debug -> %s (incompatible tiling rejected%s)\n",
+               loud, loud ? "FAIL" : "PASS", loud ? ", but not at debug level" : "");
+        fail |= loud != 0;
+    } else if (r4 == 0 && must_reject) {
+        printf("  M=4: ret=0 -> FAIL (tiling compatible at K=%d: the rejection was not reached)\n", K);
+        fail = 1;
     } else if (r4 == 0) {
         printf("  M=4: ret=0 (tiling compatible) — must be correct:\n");
         fail |= verify_all(C, A, B, 4, K, N);
